@@ -22,9 +22,12 @@ OPERA=$(sed -n 's#^[[:space:]]*$(OPERA_DIR)/\([A-Za-z0-9_]*\.c\).*#libopera/\1#p
 [ -n "$OPERA" ] || { echo "no libopera sources in Makefile.common" >&2; exit 1; }
 
 L=libretro-common
-WORK=${TMPDIR:-/tmp}/cel_facing_test.$$
-mkdir -p "$WORK"
-trap 'rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/cel_facing_test.XXXXXX") || exit 1
+cleanup() { [ -n "$WORK" ] && [ -d "$WORK" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 SRC="tests/madam/cel_facing_test.c $OPERA
      $L/cdrom/cdrom.c $L/compat/compat_posix_string.c

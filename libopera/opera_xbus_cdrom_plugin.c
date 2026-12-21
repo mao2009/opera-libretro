@@ -60,3 +60,10 @@ xbus_cdrom_plugin(int   proc_,
 
   return NULL;
 }
+
+
+cdrom_device_t *
+opera_cdrom_device_get(void)
+{
+  return &g_CDROM_DEVICE;
+}

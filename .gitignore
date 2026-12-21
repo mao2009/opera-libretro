@@ -12,3 +12,4 @@
 /opera-test-harness
 /opera-test-harness-runs/
 .vscode/pro-deployer.json
+/.build-config

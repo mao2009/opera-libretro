@@ -1,0 +1,90 @@
+#!/bin/sh
+# Libretro disk control regression test.
+#
+#   sh tests/libretro/run
+#
+# Builds tests/libretro/disk_control_test.c under AddressSanitizer + UBSan
+# and runs it against the core's own opera_libretro.so: CUE/BIN discs are
+# loaded, appended and swapped while frames run, the serialized state is
+# checked to keep CPU, RAM and NVRAM across a swap, a bad image is made to
+# fail without losing the old media, and raw ISO and CHD content is loaded
+# when the fixture supports it.  The core is dlopen()ed exactly as a
+# frontend loads it, so the disk control entry points are the ones
+# RetroArch calls.
+#
+# Host only: needs python3 (the CHD test's fixture writer makes the discs)
+# and a cc with AddressSanitizer and UBSan (gcc or clang).  CHD checks run
+# when chdman is on PATH; otherwise they are skipped and said to be.
+set -e
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+
+command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 1; }
+
+CC=${CC:-cc}
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/libretro_disk_test.XXXXXX") || exit 1
+cleanup() { [ -n "$WORK" ] && [ -d "$WORK" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The core has to be the current build of this tree.  A sanitizer change
+# rebuilds it: the Makefile keys its objects on the compile flags.
+make -s opera_libretro.so
+
+python3 tests/chd/make_fixture.py "$WORK/disc1" 1
+python3 tests/chd/make_fixture.py "$WORK/disc2" 2
+python3 tests/chd/make_fixture.py "$WORK/disc3" 3
+python3 - "$WORK/game.iso" "$WORK/corrupt.cue" <<'EOF'
+import sys
+with open(sys.argv[1], 'wb') as f:
+    f.write(bytes(range(256)) * (2048 * 100 // 256))
+with open(sys.argv[2], 'w') as f:
+    f.write('FILE "no-such-file.bin" BINARY\n'
+            '  TRACK 01 MODE1/2352\n'
+            '    INDEX 01 00:00:00\n')
+EOF
+
+# Positional parameters, so paths (and TMPDIR with spaces) stay quoted.
+set --
+if command -v chdman >/dev/null; then
+   chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null
+   chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null
+   set -- "$WORK/disc1.chd" "$WORK/disc2.chd"
+else
+   echo "chdman not found: CHD checks are skipped" >&2
+fi
+
+"$CC" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+   -Ilibretro-common/include \
+   -o "$WORK/disk_control_test" tests/libretro/disk_control_test.c \
+   -ldl -lm -lpthread
+
+export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+"$WORK/disk_control_test" "$ROOT/opera_libretro.so" \
+   "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/disc3.cue" \
+   "$WORK/game.iso" "$WORK/missing.cue" "$WORK/corrupt.cue" \
+   "$@"
+
+# Lifecycle: the frontend refuses the disk interface.  The content still
+# loads, so the harness has to unload before deinit; a missed unload shows
+# up as a LeakSanitizer report at exit.
+set +e
+OPERA_TEST_REFUSE_DISK_INTERFACE=1 "$WORK/disk_control_test" \
+   "$ROOT/opera_libretro.so" \
+   "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/disc3.cue" \
+   "$WORK/game.iso" "$WORK/missing.cue" "$WORK/corrupt.cue" \
+   "$@" >"$WORK/refused.log" 2>&1
+REFUSED_RC=$?
+set -e
+[ "$REFUSED_RC" -eq 3 ] \
+   || { echo "FAIL: the refused-interface run exited $REFUSED_RC, want 3" >&2; exit 1; }
+grep -q 'FATAL\[3\]' "$WORK/refused.log" \
+   || { echo "FAIL: the refused-interface run gave no FATAL[3]" >&2; exit 1; }
+if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error:' "$WORK/refused.log"; then
+   echo "FAIL: a sanitizer reported in the refused-interface run" >&2
+   exit 1
+fi
+echo "lifecycle: refused disk interface unloads cleanly"

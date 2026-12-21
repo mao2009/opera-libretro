@@ -631,6 +631,22 @@ FLAGS += $(COREDEFINES) -D__LIBRETRO__ $(WARNINGS)
 
 CFLAGS += $(FLAGS)
 
+# A change of compiler or flags (a sanitizer switch, for one) must not
+# reuse objects built with the old ones.  The last configuration is kept
+# in .build-config; a mismatch removes the objects and the target before
+# the build rules run.  FORCE makes the check run on every invocation,
+# while -n still prints the recipe without executing it.
+.DEFAULT_GOAL := all
+export BUILD_CONFIG := $(CC)|$(CFLAGS)|$(LDFLAGS)
+
+.PHONY: FORCE
+FORCE:
+
+.build-config: FORCE
+	@printf '%s' "$$BUILD_CONFIG" | cmp -s - $@ || { printf '%s' "$$BUILD_CONFIG" > $@; rm -f $(OBJECTS) $(TARGET); }
+
+$(OBJECTS): .build-config
+
 OBJOUT   = -o
 LINKOUT  = -o
 
