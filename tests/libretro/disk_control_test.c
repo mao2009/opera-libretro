@@ -669,6 +669,29 @@ static int find_file(const char *dir, const char *prefix, const char *suffix,
    return 0;
 }
 
+static int read_file(const char *path, unsigned char **data, long *size)
+{
+   FILE *f = fopen(path, "rb");
+   long n;
+
+   if (!f)
+      return 0;
+   fseek(f, 0, SEEK_END);
+   n = ftell(f);
+   fseek(f, 0, SEEK_SET);
+   *data = (unsigned char *)malloc(n > 0 ? (size_t)n : 1);
+   if (!*data || fread(*data, 1, (size_t)n, f) != (size_t)n)
+   {
+      fclose(f);
+      free(*data);
+      *data = NULL;
+      return 0;
+   }
+   fclose(f);
+   *size = n;
+   return 1;
+}
+
 static void nvram_test(struct core *core, const char *d1, const char *d2)
 {
    static const unsigned char marker[8] = { 0x4f, 0x50, 0x45, 0x52, 0x41, 0x21, 0x21 };
@@ -747,6 +770,142 @@ static void nvram_test(struct core *core, const char *d1, const char *d2)
 
    free(state);
    free(srm_data);
+   core->unload_game();
+}
+
+/* A different disc resets the console once, at the next frame boundary,
+ * and the NVRAM keeps its identity and contents. */
+static void reset_test(struct core *core, const char *d1, const char *d2)
+{
+   struct retro_game_info info;
+   char dir[4096];
+   char per[4200];
+   char srm[4096];
+   char diff[512];
+   unsigned char *nv_before = NULL;
+   unsigned char *nv_after = NULL;
+   long nv_size = 0;
+   long nv_size_after = 0;
+   size_t size;
+   unsigned char *before = NULL;
+   unsigned char *mid = NULL;
+   unsigned char *after = NULL;
+   const unsigned char *arm_a = NULL;
+   const unsigned char *arm_b = NULL;
+   const unsigned char *mem = NULL;
+   size_t arm_a_len = 0;
+   size_t arm_b_len = 0;
+   size_t mem_len = 0;
+   const char *slash;
+
+   strncpy(dir, d1, sizeof(dir) - 1);
+   dir[sizeof(dir) - 1] = 0;
+   slash = strrchr(dir, '/');
+   if (slash)
+      dir[slash - dir] = 0;
+   else
+      strcpy(dir, ".");
+   snprintf(per, sizeof(per), "%s/opera/per_game", dir);
+
+   check(load(core, d1), "reset: load disc 1");
+   run_frames(core, 60);
+   check(find_file(per, "disc1.", ".srm", srm, sizeof(srm)),
+         "reset: the NVRAM file exists");
+   check(read_file(srm, &nv_before, &nv_size), "reset: it reads");
+
+   size = core->serialize_size();
+   before = (unsigned char *)malloc(size);
+   mid = (unsigned char *)malloc(size);
+   after = (unsigned char *)malloc(size);
+   check(before && mid && after && size > 0, "reset: buffers");
+   check(core->serialize(before, size), "reset: state before the swap");
+
+   log_clear();
+   check(g_disk->set_eject_state(true), "reset: eject");
+   check(g_disk->add_image_index(), "reset: append disc 2");
+   check(log_count("resetting after disc change") == 0,
+         "reset: adding a disc does not reset");
+   memset(&info, 0, sizeof(info));
+   info.path = d2;
+   check(g_disk->replace_image_index(1, &info), "reset: fill slot 1");
+   check(log_count("resetting after disc change") == 0,
+         "reset: replacing an image does not reset");
+   check(g_disk->set_image_index(1), "reset: select disc 2");
+   check(log_count("resetting after disc change") == 0,
+         "reset: selecting a disc does not reset");
+   check(g_disk->set_eject_state(false), "reset: insert disc 2");
+
+   check(core->serialize(mid, size), "reset: state after the insert");
+   check(states_preserved(before, mid, size, diff, sizeof(diff)),
+         "reset: the callback itself does not reset");
+   check(log_count("resetting after disc change") == 0,
+         "reset: it waits for a frame boundary");
+
+   run_frames(core, 1);
+   check(log_count("resetting after disc change") == 1,
+         "reset: one reset at the frame boundary");
+   check(core->serialize(after, size), "reset: state after the reset");
+   check(find_chunk(before, size, "ARM", &arm_a, &arm_a_len)
+         && find_chunk(after, size, "ARM", &arm_b, &arm_b_len)
+         && arm_a_len == arm_b_len
+         && memcmp(arm_a, arm_b, arm_a_len) != 0,
+         "reset: the CPU state was restarted");
+
+   run_frames(core, 30);
+   check(log_count("resetting after disc change") == 1,
+         "reset: no second reset");
+   check(g_disk->get_num_images() == 2 && g_disk->get_image_index() == 1,
+         "reset: the disc list and index are kept");
+
+   /* Reinserting the same disc must not reset again. */
+   check(g_disk->set_eject_state(true), "reset: eject for the same disc");
+   check(g_disk->set_eject_state(false), "reset: insert the same disc");
+   run_frames(core, 5);
+   check(log_count("resetting after disc change") == 1,
+         "reset: the same disc does not reset");
+
+   /* A failed insert must not reset, and a retry on a real change must. */
+   check(g_disk->set_eject_state(true), "reset: eject for a bad disc");
+   check(g_disk->add_image_index(), "reset: append a bad slot");
+   info.path = "/no-such-dir/no-disc.cue";
+   check(g_disk->replace_image_index(2, &info), "reset: fill the bad slot");
+   check(g_disk->set_image_index(2), "reset: select the bad disc");
+   check(!g_disk->set_eject_state(false), "reset: the bad insert fails");
+   run_frames(core, 5);
+   check(log_count("resetting after disc change") == 1,
+         "reset: a failed insert does not reset");
+   check(g_disk->set_image_index(0), "reset: retry with disc 1");
+   check(g_disk->set_eject_state(false), "reset: insert disc 1");
+   run_frames(core, 1);
+   check(log_count("resetting after disc change") == 2,
+         "reset: the retry resets");
+   check(g_disk->set_eject_state(true), "reset: eject for disc 2 again");
+   check(g_disk->set_image_index(1), "reset: select disc 2 again");
+   check(g_disk->set_eject_state(false), "reset: insert disc 2 again");
+   run_frames(core, 1);
+   check(log_count("resetting after disc change") == 3,
+         "reset: consecutive swaps reset each time");
+
+   check(find_file(per, "disc1.", ".srm", srm, sizeof(srm))
+         && !find_file(per, "disc2.", ".srm", srm, sizeof(srm)),
+         "reset: the save identity is still disc 1's");
+   check(find_file(per, "disc1.", ".srm", srm, sizeof(srm))
+         && read_file(srm, &nv_after, &nv_size_after),
+         "reset: the NVRAM file reads after the reset");
+   check(nv_size == nv_size_after
+         && memcmp(nv_before, nv_after, (size_t)nv_size) == 0,
+         "reset: the NVRAM file content is unchanged");
+   check(find_chunk(after, size, "MEM2", &mem, &mem_len)
+         && mem_len >= (size_t)nv_size
+         && memcmp(mem + mem_len - (size_t)nv_size, nv_after,
+                   (size_t)nv_size) == 0,
+         "reset: in-memory NVRAM matches the file");
+
+   free(before);
+   free(mid);
+   free(after);
+   free(nv_before);
+   free(nv_after);
    core->unload_game();
 }
 
@@ -884,6 +1043,7 @@ int main(int argc, char **argv)
 
    /* ---- NVRAM follows the playlist, and comes back from the file ---- */
    nvram_test(&core, argv[2], argv[3]);
+   reset_test(&core, argv[2], argv[3]);
 
    /* ---- three more discs, cycled back and forth ---- */
    check(load(&core, argv[2]), "multi: load disc 1");
@@ -904,7 +1064,9 @@ int main(int argc, char **argv)
       check(g_disk->set_image_index(sel), "multi: select");
       check(g_disk->set_eject_state(false), "multi: insert");
    }
-   check(log_count("stateful swapped image") == 4, "multi: four swaps");
+   /* slot 3 holds disc 1 again: the same media is not reloaded */
+   check(log_count("stateful swapped image") == 3,
+         "multi: three swaps, the duplicate disc is not reloaded");
    core.unload_game();
 
    /* ---- swapping while the 3DO is reading the disc ---- */

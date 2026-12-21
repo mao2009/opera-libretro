@@ -60,13 +60,17 @@ static char       g_DISK_LABELS[DISK_MAX][128];
 static unsigned   g_DISK_COUNT = 0;
 static unsigned   g_DISK_INDEX = 0;
 static bool       g_DISK_EJECTED = false;
-/* g_DISK_MEDIA_INDEX names the image last put in the drive while
- * g_DISK_MEDIA_LOADED. Opening the tray empties the drive but keeps the
- * record, so reinserting the same disc restores its media instead of
- * reopening it. g_DISK_INDEX is what the frontend selected, which can
- * differ while the tray is open. */
+/* g_DISK_MEDIA_PATH names the image last put in the drive while
+ * g_DISK_MEDIA_LOADED. The tray can be open without touching the drive:
+ * a media change is deferred until the insert is confirmed, so opening and
+ * closing on the same disc leaves the running game alone. g_DISK_INDEX is
+ * what the frontend selected, which can differ while the tray is open. */
 static bool       g_DISK_MEDIA_LOADED = false;
 static unsigned   g_DISK_MEDIA_INDEX = 0;
+static char       g_DISK_MEDIA_PATH[PATH_MAX_LENGTH];
+/* A different disc was latched: restart the console at the next frame
+ * boundary, once. */
+static bool       g_RESET_PENDING = false;
 static bool       g_DISK_CONTENT_LOADED = false;
 /* set_initial_image() comes before the content, so its choice waits
  * for the image list retro_load_game builds. */
@@ -495,6 +499,8 @@ cdimage_ode_launch(const char *path_)
   /* The drive now holds an image the disc list does not name: a later
    * insert at the old index must reopen instead of restoring it. */
   g_DISK_MEDIA_LOADED = false;
+  g_DISK_MEDIA_PATH[0] = 0;
+  g_RESET_PENDING = false;
 
   retro_log_printf_cb(RETRO_LOG_INFO,
                       "[Opera]: ODE launched image - %s\n",
@@ -562,23 +568,24 @@ disk_set_eject_state(bool ejected_)
 
   if(ejected_)
     {
+      /* Only the frontend tray state changes: the media is left alone
+       * until an insert is confirmed, so opening and closing on the same
+       * disc does not disturb the running game. */
       g_DISK_EJECTED = true;
-      /* The drive is emptied, but g_DISK_MEDIA_INDEX still names the
-       * image it held: inserting it again restores it without a reopen. */
-      opera_cdrom_media_eject(opera_cdrom_device_get());
       return true;
     }
 
-  /* Closing the tray. If the selected image is already in the drive the
-   * image is not reopened, but the eject above still emptied the drive, so
-   * its media has to be put back. */
   if(g_DISK_INDEX < g_DISK_COUNT)
     {
       /* An empty slot is not a disc: leave the tray open rather than
        * trying to open an empty path. */
       if(g_DISK_PATHS[g_DISK_INDEX][0] == 0)
         return false;
-      if(!(g_DISK_MEDIA_LOADED && g_DISK_MEDIA_INDEX == g_DISK_INDEX))
+
+      /* Compare the media itself, not just the index: a duplicate entry
+       * of the disc already in the drive is not a disc change. */
+      if(!(g_DISK_MEDIA_LOADED
+           && (strcmp(g_DISK_MEDIA_PATH, g_DISK_PATHS[g_DISK_INDEX]) == 0)))
         {
           if(media_swap_stateful(g_DISK_PATHS[g_DISK_INDEX]) != 0)
             {
@@ -587,10 +594,20 @@ disk_set_eject_state(bool ejected_)
             }
           g_DISK_MEDIA_INDEX  = g_DISK_INDEX;
           g_DISK_MEDIA_LOADED = true;
+          strlcpy(g_DISK_MEDIA_PATH, g_DISK_PATHS[g_DISK_INDEX],
+                  sizeof(g_DISK_MEDIA_PATH));
+          /* A different disc is in the console: the 3DO restarts from it. */
+          g_RESET_PENDING = true;
         }
-      else
-        opera_cdrom_media_load(opera_cdrom_device_get());
     }
+  else if(g_DISK_MEDIA_LOADED)
+    {
+      /* The frontend closed the tray with no disc selected. */
+      opera_cdrom_media_eject(opera_cdrom_device_get());
+      g_DISK_MEDIA_LOADED = false;
+      g_DISK_MEDIA_PATH[0] = 0;
+    }
+
   g_DISK_EJECTED = false;
   return true;
 }
@@ -802,7 +819,9 @@ disk_state_reset(void)
   g_DISK_EJECTED      = false;
   g_DISK_MEDIA_LOADED = false;
   g_DISK_MEDIA_INDEX  = 0;
+  g_DISK_MEDIA_PATH[0] = 0;
   g_DISK_CONTENT_LOADED = false;
+  g_RESET_PENDING = false;
   memset(g_DISK_PATHS, 0, sizeof(g_DISK_PATHS));
   memset(g_DISK_LABELS, 0, sizeof(g_DISK_LABELS));
 }
@@ -1142,6 +1161,8 @@ retro_load_game(const struct retro_game_info *info_)
   g_DISK_CONTENT_LOADED = true;
   g_DISK_MEDIA_INDEX    = g_DISK_INDEX;
   g_DISK_MEDIA_LOADED   = true;
+  strlcpy(g_DISK_MEDIA_PATH, content_path, sizeof(g_DISK_MEDIA_PATH));
+  g_RESET_PENDING       = false;
 
   return true;
 }
@@ -1358,6 +1379,8 @@ retro_reset_core(retro_reset_flags_t flags_)
 void
 retro_reset(void)
 {
+  /* An explicit reset also satisfies a pending disc-change reset. */
+  g_RESET_PENDING = false;
   retro_reset_core(RETRO_RESET_FLAG_SAVE_NVRAM);
 }
 
@@ -1371,7 +1394,27 @@ ode_reset_if_requested(void)
   retro_log_printf_cb(RETRO_LOG_INFO,
                       "[Opera]: ODE media launch requested core reset\n");
   /* cdimage_ode_launch already saved NVRAM before switching game paths. */
+  g_RESET_PENDING = false;
   retro_reset_core(RETRO_RESET_FLAG_NONE);
+  return true;
+}
+
+/* A different disc was latched by the Disk Control insert.  The reset runs
+ * here, between frames, not inside the disk callback: one reset per change,
+ * and none after a failed insert (the flag is only set on success). */
+static
+bool
+disc_reset_if_requested(void)
+{
+  if(!g_RESET_PENDING)
+    return false;
+
+  g_RESET_PENDING = false;
+  retro_log_printf_cb(RETRO_LOG_INFO,
+                      "[Opera]: resetting after disc change\n");
+  /* Saves the NVRAM in memory to the content's file, then loads it back
+   * after the fresh boot, so the save identity and contents stay. */
+  retro_reset_core(RETRO_RESET_FLAG_SAVE_NVRAM);
   return true;
 }
 
@@ -1425,6 +1468,9 @@ retro_run(void)
     return;
 
   if(ode_reset_if_requested())
+    return;
+
+  if(disc_reset_if_requested())
     return;
 
   process_opts_if_updated();

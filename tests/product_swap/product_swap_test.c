@@ -379,12 +379,9 @@ int main(int argc, char **argv)
    step(g_disk->set_image_index(3), "product: select the missing disc");
    check(!g_disk->set_eject_state(false), "product: inserting the missing disc fails");
    check(g_disk->get_eject_state(), "product: the tray stays open");
-   {
-      uint8_t got[4096];
-      uint32_t len = 0;
-      check(hook_read(LBA, got, sizeof(got), &len) != 0,
-            "product: the open tray serves no sector");
-   }
+   /* The tray is open but the media change is deferred: the running
+    * game keeps its disc until an insert is confirmed. */
+   read_matches(argv[7], "product: the open tray still reads disc 3");
    step(g_disk->set_image_index(2), "product: select disc 3 again");
    step(g_disk->set_eject_state(false), "product: put disc 3 back");
    read_matches(argv[7], "product: disc 3 reads again");
