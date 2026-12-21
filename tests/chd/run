@@ -32,7 +32,11 @@ esac
 
 L=libretro-common
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/cdimage_chd_test.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+cleanup() { [ -n "$WORK" ] && [ -d "$WORK" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 SRC="tests/chd/cdimage_chd_test.c retro_cdimage.c cuefile.c
      opera_lr_callbacks.c

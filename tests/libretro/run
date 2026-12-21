@@ -23,7 +23,11 @@ command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 1; }
 
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/libretro_disk_test.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+cleanup() { [ -n "$WORK" ] && [ -d "$WORK" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # The core has to be the current build of this tree.  A sanitizer change
 # rebuilds it: the Makefile keys its objects on the compile flags.

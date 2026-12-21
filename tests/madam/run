@@ -23,7 +23,11 @@ OPERA=$(sed -n 's#^[[:space:]]*$(OPERA_DIR)/\([A-Za-z0-9_]*\.c\).*#libopera/\1#p
 
 L=libretro-common
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/cel_facing_test.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+cleanup() { [ -n "$WORK" ] && [ -d "$WORK" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 SRC="tests/madam/cel_facing_test.c $OPERA
      $L/cdrom/cdrom.c $L/compat/compat_posix_string.c

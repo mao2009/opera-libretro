@@ -71,3 +71,13 @@ native binaries under ASan and UBSan, so they run on a Linux host only.
   READ_DATA, swaps between CUE/BIN and CHD media with different data and
   TOC, and compares what the drive returns with the image on disc. Needs
   `python3`; CHD checks run when `chdman` is on PATH.
+
+## Builds
+
+One build at a time per worktree. The Makefile keeps the last compiler and
+flag set in `.build-config` and drops the objects when it changes, so a
+switch between a release and a sanitizer build cannot mix them; but two
+`make` processes in the same tree are not supported, whatever their
+settings. A suite that needs a second configuration (`tests/product_swap`)
+builds a copy of the tree under `TMPDIR` instead. `make -n` has no side
+effects.
