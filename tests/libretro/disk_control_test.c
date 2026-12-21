@@ -380,6 +380,8 @@ static void state_test(struct core *core, const char *disc1, const char *disc2)
    check(core->serialize(after, size), "state: serialize after the swap");
    check(states_preserved(before, after, size, diff, sizeof(diff)),
          "state: CPU (ARM) and RAM/NVRAM (MEM2) unchanged by the swap");
+   check(diff[0] == 0 || strcmp(diff, "XBUS ") == 0,
+         "state: only the CD-ROM (XBUS) chunk may differ");
    if (diff[0])
       printf("INFO: chunks that differ after the swap: %s\n", diff);
    else

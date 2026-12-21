@@ -585,6 +585,7 @@ dsp_state_read_live(opera_state_reader_t *reader_,
 {
   uint32_t i;
   uint8_t b;
+  int32_t bs;
 
   if(!opera_state_read_u16_array(reader_,live_->NMem,2048) ||
      !opera_state_read_u16_array(reader_,live_->IMem,1024) ||
@@ -601,7 +602,10 @@ dsp_state_read_live(opera_state_reader_t *reader_,
      !opera_state_read_i16(reader_,&live_->flags.MULT2) ||
      !opera_state_read_i16(reader_,&live_->flags.ALU1) ||
      !opera_state_read_i16(reader_,&live_->flags.ALU2) ||
-     !opera_state_read_i32(reader_,&live_->flags.BS) ||
+     /* BS goes through a local: INTAG_t is declared under
+      * #pragma pack(1), so &live_->flags.BS can be only 2-byte aligned
+      * and passing it as an int32_t* is undefined. */
+     !opera_state_read_i32(reader_,&bs) ||
      !opera_state_read_u16(reader_,&live_->flags.RMAP) ||
      !opera_state_read_u16(reader_,&live_->flags.nOP_MASK) ||
      !opera_state_read_u16(reader_,&live_->flags.WRITEBACK) ||
@@ -609,6 +613,7 @@ dsp_state_read_live(opera_state_reader_t *reader_,
      !opera_state_read_u8(reader_,&b))
     return false;
   live_->flags.Running = (b != 0);
+  live_->flags.BS = bs;
   if(!opera_state_read_u8(reader_,&b))
     return false;
   live_->flags.GenFIQ = (b != 0);

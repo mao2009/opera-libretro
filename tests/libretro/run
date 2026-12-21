@@ -29,9 +29,9 @@ trap 'rm -rf "$WORK"' EXIT
 # The core has to be the current build of this tree.
 make -s opera_libretro.so
 
-python3 tests/chd/make_fixture.py "$WORK/disc1"
-python3 tests/chd/make_fixture.py "$WORK/disc2"
-python3 tests/chd/make_fixture.py "$WORK/disc3"
+python3 tests/chd/make_fixture.py "$WORK/disc1" 1
+python3 tests/chd/make_fixture.py "$WORK/disc2" 2
+python3 tests/chd/make_fixture.py "$WORK/disc3" 3
 python3 - "$WORK/game.iso" "$WORK/corrupt.cue" <<'EOF'
 import sys
 with open(sys.argv[1], 'wb') as f:

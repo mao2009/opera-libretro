@@ -119,6 +119,19 @@ static uint32_t track2_msf(const cdrom_device_t *cd)
         |  (uint32_t)cd->disc.disc_toc[2].frames;
 }
 
+/* The same track start, read from the image the drive was given. */
+static uint32_t image_track2_msf(void)
+{
+   uint8_t first = 0, last = 0, disc_id = 0;
+   toc_entry_t toc[100];
+
+   memset(toc, 0, sizeof(toc));
+   retro_cdimage_get_toc(&IMG, &first, &last, &disc_id, toc, sizeof(toc));
+   return ((uint32_t)toc[2].minutes << 16)
+        | ((uint32_t)toc[2].seconds << 8)
+        |  (uint32_t)toc[2].frames;
+}
+
 #define LBA 100
 static uint8_t FIRST[4096];
 static uint32_t FIRST_LEN;
@@ -162,9 +175,11 @@ int main(int argc, char **argv)
    check((len != FIRST_LEN) || (memcmp(data, FIRST, len) != 0),
          "disc 2's bytes differ from disc 1's (not stale media)");
    check(CD.disc.track_last == track1_last,
-         "the track count comes from disc 2's TOC");
+         "the track count is still the disc's");
+   check(track2_msf(&CD) == image_track2_msf(),
+         "the drive's TOC matches the image in it");
    check(track2_msf(&CD) != disc1_track2,
-         "the track 2 start LBA comes from disc 2's TOC");
+         "the track 2 start LBA changed with disc 2");
 
    /* ---- and back ---- */
    check(swap_media(argv[1]) == 0, "disc 1 reopens");

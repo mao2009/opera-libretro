@@ -1034,7 +1034,10 @@ retro_load_game(const struct retro_game_info *info_)
   if(content_path_is_m3u(content_path))
     {
       if(content_m3u_load(content_path) != 0)
-        return false;
+        {
+          disk_pending_clear();
+          return false;
+        }
       content_path = g_DISK_PATHS[0];
     }
   else if(content_path != NULL)
@@ -1072,6 +1075,7 @@ retro_load_game(const struct retro_game_info *info_)
   if(rv == -1)
     {
       disk_state_reset();
+      disk_pending_clear();
       return false;
     }
 
@@ -1090,6 +1094,7 @@ retro_load_game(const struct retro_game_info *info_)
       retro_cdimage_close(&CDIMAGE);
       game_info_path_free();
       disk_state_reset();
+      disk_pending_clear();
       return false;
     }
 
@@ -1105,6 +1110,7 @@ retro_load_game(const struct retro_game_info *info_)
       opera_mem_destroy();
       opera_lr_opts_reset();
       disk_state_reset();
+      disk_pending_clear();
       return false;
     }
 
@@ -1253,10 +1259,15 @@ void
 retro_init(void)
 {
   bool fixed_random_seed;
+
   struct retro_log_callback log;
   uint32_t random_seed;
   unsigned level;
   uint64_t serialization_quirks;
+
+  /* The documented place for the disk interface; retro_set_environment()
+   * registers it earlier too, so set_initial_image() can arrive. */
+  disk_control_register();
 
   level = 5;
   serialization_quirks = (RETRO_SERIALIZATION_QUIRK_ENDIAN_DEPENDENT |
