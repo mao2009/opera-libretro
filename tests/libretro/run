@@ -1,0 +1,46 @@
+#!/bin/sh
+# Libretro disk control regression test.
+#
+#   sh tests/libretro/run
+#
+# Builds tests/libretro/disk_control_test.c under AddressSanitizer + UBSan
+# and runs it against the core's own opera_libretro.so: a CUE/BIN disc is
+# loaded, a second disc appended, the tray ejected/inserted to swap the
+# media, swapped back, and a bad image made to fail without losing the
+# old media; then a raw ISO is loaded.  The core is dlopen()ed exactly as
+# a frontend loads it, so the disk control entry points are the ones
+# RetroArch calls.
+#
+# Host only: needs python3 (the CHD test's fixture writer makes the discs)
+# and a cc with AddressSanitizer and UBSan (gcc or clang).
+set -e
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+
+command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 1; }
+
+CC=${CC:-cc}
+WORK=${TMPDIR:-/tmp}/libretro_disk_test.$$
+mkdir -p "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+
+# The core has to be the current build of this tree.
+make -s opera_libretro.so
+
+python3 tests/chd/make_fixture.py "$WORK/disc1"
+python3 tests/chd/make_fixture.py "$WORK/disc2"
+python3 - "$WORK/game.iso" <<'EOF'
+import sys
+with open(sys.argv[1], 'wb') as f:
+    f.write(bytes(range(256)) * (2048 * 100 // 256))
+EOF
+
+"$CC" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+   -Ilibretro-common/include \
+   -o "$WORK/disk_control_test" tests/libretro/disk_control_test.c \
+   -ldl -lm -lpthread
+
+export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
+"$WORK/disk_control_test" "$ROOT/opera_libretro.so" \
+   "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/game.iso" \
+   "$WORK/missing.cue"
