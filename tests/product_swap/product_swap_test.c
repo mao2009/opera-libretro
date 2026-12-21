@@ -443,6 +443,20 @@ int main(int argc, char **argv)
       read_matches(argv[3], "product: disc 1 reads after CHD");
    }
 
+   /* Removing every image and closing the tray empties the drive. */
+   step(g_disk->set_eject_state(true), "removal: eject");
+   while (g_disk->get_num_images() > 0)
+      check(g_disk->replace_image_index(g_disk->get_num_images() - 1, NULL),
+            "removal: remove an image");
+   check(g_disk->get_num_images() == 0, "removal: no images left");
+   step(g_disk->set_eject_state(false), "removal: close the empty tray");
+   {
+      uint8_t got[4096];
+      uint32_t len = 0;
+      check(hook_read(LBA, got, sizeof(got), &len) != 0,
+            "removal: the drive is empty");
+   }
+
    cleanup();
 
    printf("\n%s (%d passed, %d failed)\n", g_fail ? "FAIL" : "PASS",

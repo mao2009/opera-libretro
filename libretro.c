@@ -600,9 +600,11 @@ disk_set_eject_state(bool ejected_)
           g_RESET_PENDING = true;
         }
     }
-  else if(g_DISK_MEDIA_LOADED)
+  else
     {
-      /* The frontend closed the tray with no disc selected. */
+      /* The frontend closed the tray with no disc selected.  Eject
+       * unconditionally: a removed image may already have cleared the
+       * media record while the drive still held the disc. */
       opera_cdrom_media_eject(opera_cdrom_device_get());
       g_DISK_MEDIA_LOADED = false;
       g_DISK_MEDIA_PATH[0] = 0;

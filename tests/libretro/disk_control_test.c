@@ -1003,8 +1003,8 @@ int main(int argc, char **argv)
    check(g_disk->set_eject_state(true), "eject again");
    check(g_disk->set_eject_state(false), "insert the same disc");
    check(log_count("stateful swapped image") == 1, "same disc not swapped twice");
-   /* The shortcut skips only the reopen: the drive ejected above must
-    * still get its media back, which a read after it shows. */
+   /* With the deferred eject the drive was never emptied, so this is the
+    * no-op path; a read shows the media is still there. */
    log_clear();
    run_frames(&core, 60);
    check(log_count("disc_blocks=2400") > 0,
