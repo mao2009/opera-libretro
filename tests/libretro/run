@@ -4,15 +4,17 @@
 #   sh tests/libretro/run
 #
 # Builds tests/libretro/disk_control_test.c under AddressSanitizer + UBSan
-# and runs it against the core's own opera_libretro.so: a CUE/BIN disc is
-# loaded, a second disc appended, the tray ejected/inserted to swap the
-# media, swapped back, and a bad image made to fail without losing the
-# old media; then a raw ISO is loaded.  The core is dlopen()ed exactly as
-# a frontend loads it, so the disk control entry points are the ones
+# and runs it against the core's own opera_libretro.so: CUE/BIN discs are
+# loaded, appended and swapped while frames run, the serialized state is
+# checked to keep CPU, RAM and NVRAM across a swap, a bad image is made to
+# fail without losing the old media, and raw ISO and CHD content is loaded
+# when the fixture supports it.  The core is dlopen()ed exactly as a
+# frontend loads it, so the disk control entry points are the ones
 # RetroArch calls.
 #
 # Host only: needs python3 (the CHD test's fixture writer makes the discs)
-# and a cc with AddressSanitizer and UBSan (gcc or clang).
+# and a cc with AddressSanitizer and UBSan (gcc or clang).  CHD checks run
+# when chdman is on PATH; otherwise they are skipped and said to be.
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -29,11 +31,25 @@ make -s opera_libretro.so
 
 python3 tests/chd/make_fixture.py "$WORK/disc1"
 python3 tests/chd/make_fixture.py "$WORK/disc2"
-python3 - "$WORK/game.iso" <<'EOF'
+python3 tests/chd/make_fixture.py "$WORK/disc3"
+python3 - "$WORK/game.iso" "$WORK/corrupt.cue" <<'EOF'
 import sys
 with open(sys.argv[1], 'wb') as f:
     f.write(bytes(range(256)) * (2048 * 100 // 256))
+with open(sys.argv[2], 'w') as f:
+    f.write('FILE "no-such-file.bin" BINARY\n'
+            '  TRACK 01 MODE1/2352\n'
+            '    INDEX 01 00:00:00\n')
 EOF
+
+CHD_ARGS=
+if command -v chdman >/dev/null; then
+   chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null
+   chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null
+   CHD_ARGS="$WORK/disc1.chd $WORK/disc2.chd"
+else
+   echo "chdman not found: CHD checks are skipped" >&2
+fi
 
 "$CC" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
    -Ilibretro-common/include \
@@ -41,6 +57,8 @@ EOF
    -ldl -lm -lpthread
 
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
+# shellcheck disable=SC2086
 "$WORK/disk_control_test" "$ROOT/opera_libretro.so" \
-   "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/game.iso" \
-   "$WORK/missing.cue"
+   "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/disc3.cue" \
+   "$WORK/game.iso" "$WORK/missing.cue" "$WORK/corrupt.cue" \
+   $CHD_ARGS

@@ -36,6 +36,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <ctype.h>
+
+#include <string/stdstring.h>
 
 #define CDIMAGE_SECTOR_SIZE 2048
 
@@ -244,7 +247,7 @@ retro_get_system_info(struct retro_system_info *info_)
   info_->library_name     = "Opera";
   info_->library_version  = "1.0.0" GIT_VERSION;
   info_->need_fullpath    = true;
-  info_->valid_extensions = "iso|bin|chd|cue";
+  info_->valid_extensions = "iso|bin|chd|cue|m3u";
 }
 
 size_t
@@ -385,16 +388,16 @@ print_cdimage_open_fail(const char *path_)
 
 static
 int
-open_cdimage_if_needed(const struct retro_game_info *info_)
+open_cdimage_path(const char *path_)
 {
   int rv;
 
-  if(!info_)
+  if(path_ == NULL)
     return 0;
 
-  rv = retro_cdimage_open(info_->path,&CDIMAGE);
+  rv = retro_cdimage_open(path_,&CDIMAGE);
   if(rv == -1)
-    return print_cdimage_open_fail(info_->path);
+    return print_cdimage_open_fail(path_);
 
   return 0;
 }
@@ -608,6 +611,10 @@ disk_replace_image_index(unsigned index_, const struct retro_game_info *info_)
     }
   strncpy(g_DISK_PATHS[index_], info_->path, PATH_MAX_LENGTH - 1);
   g_DISK_PATHS[index_][PATH_MAX_LENGTH - 1] = 0;
+  /* The path in the drive is no longer this entry's: a later insert at
+   * this index has to open the new image. */
+  if(g_DISK_HAVE_SWAPPED && g_DISK_LAST_SWAPPED == index_)
+    g_DISK_HAVE_SWAPPED = false;
   return true;
 }
 
@@ -683,17 +690,102 @@ ode_root_set_for_path(const char *path_)
   opera_cdrom_ode_set_root(root);
 }
 
+/*
+ * An M3U playlist names the images of a multi-disc game, one path per
+ * line, relative to the playlist unless absolute, with '#' comments.
+ * RetroArch hands a need_fullpath core the playlist itself, so the core
+ * registers the images and loads the first one. A listed file that is
+ * gone is skipped with a warning: one stale entry must not make the
+ * remaining discs unusable. The playlist path is kept as the content
+ * identity only through the first image, matching the single-disc case:
+ * NVRAM is saved for the image that is in the drive.
+ */
 static
-void
-ode_root_set_for_content(const struct retro_game_info *info_)
+bool
+content_path_is_m3u(const char *path_)
 {
-  if((info_ == NULL) || (info_->path == NULL))
+  const char *ext;
+
+  if(path_ == NULL)
+    return false;
+
+  ext = path_get_extension(path_);
+  return (ext != NULL) && string_is_equal_noncase(ext, "m3u");
+}
+
+static
+int
+content_m3u_load(const char *m3u_path_)
+{
+  RFILE *f;
+  char m3u_dir[PATH_MAX_LENGTH];
+  char line[PATH_MAX_LENGTH];
+  unsigned count = 0;
+
+  strlcpy(m3u_dir, m3u_path_, sizeof(m3u_dir));
+  path_basedir(m3u_dir);
+
+  f = filestream_open(m3u_path_,
+                      RETRO_VFS_FILE_ACCESS_READ,
+                      RETRO_VFS_FILE_ACCESS_HINT_NONE);
+  if(f == NULL)
     {
-      opera_cdrom_ode_set_root(NULL);
-      return;
+      retro_log_printf_cb(RETRO_LOG_ERROR,
+                          "[Opera]: cannot read playlist - %s\n", m3u_path_);
+      return -1;
     }
 
-  ode_root_set_for_path(info_->path);
+  while((count < DISK_MAX) && (filestream_gets(f, line, sizeof(line)) != NULL))
+    {
+      char  *p = line;
+      char   path[PATH_MAX_LENGTH];
+      size_t len;
+
+      /* A UTF-8 BOM before the first entry is not part of the path. */
+      if(   (count == 0)
+         && ((unsigned char)p[0] == 0xEF)
+         && ((unsigned char)p[1] == 0xBB)
+         && ((unsigned char)p[2] == 0xBF))
+        p += 3;
+
+      len = strlen(p);
+      while((len > 0) && (isspace((unsigned char)p[len - 1]) != 0))
+        p[--len] = 0;
+      while(isspace((unsigned char)*p) != 0)
+        p++;
+
+      if((*p == 0) || (*p == '#'))
+        continue;
+
+      if(path_is_absolute(p))
+        strlcpy(path, p, sizeof(path));
+      else
+        fill_pathname_join(path, m3u_dir, p, sizeof(path));
+
+      if(!path_is_valid(path))
+        {
+          retro_log_printf_cb(RETRO_LOG_WARN,
+                              "[Opera]: playlist entry missing, skipped - %s\n",
+                              path);
+          continue;
+        }
+
+      strlcpy(g_DISK_PATHS[count], path, PATH_MAX_LENGTH);
+      count++;
+    }
+
+  filestream_close(f);
+
+  if(count == 0)
+    {
+      retro_log_printf_cb(RETRO_LOG_ERROR,
+                          "[Opera]: playlist has no usable image - %s\n",
+                          m3u_path_);
+      return -1;
+    }
+
+  g_DISK_COUNT = count;
+  return 0;
 }
 
 static
@@ -717,27 +809,42 @@ bool
 retro_load_game(const struct retro_game_info *info_)
 {
   int rv;
+  const char *content_path;
   struct retro_disk_control_ext_callback diskcb;
 
   content_runtime_reset();
-  game_info_path_save(info_);
 
-  /* Initialize single-disc image list; M3U will populate multiple. */
+  /* Initialize the image list: one image for plain content, every entry
+   * of an M3U playlist otherwise. */
   g_DISK_COUNT = 0;
   g_DISK_INDEX = 0;
   g_DISK_EJECTED = false;
-  if(info_ != NULL && info_->path != NULL)
+  /* The content load itself puts image 0 in the drive: no index counts
+   * as already swapped, whatever a previous game left behind. */
+  g_DISK_HAVE_SWAPPED = false;
+  g_DISK_LAST_SWAPPED = 0;
+
+  content_path = (info_ != NULL) ? info_->path : NULL;
+  if(content_path_is_m3u(content_path))
+    {
+      if(content_m3u_load(content_path) != 0)
+        return false;
+      content_path = g_DISK_PATHS[0];
+    }
+  else if(content_path != NULL)
     {
       g_DISK_COUNT = 1;
-      strncpy(g_DISK_PATHS[0], info_->path, PATH_MAX_LENGTH - 1);
+      strncpy(g_DISK_PATHS[0], content_path, PATH_MAX_LENGTH - 1);
       g_DISK_PATHS[0][PATH_MAX_LENGTH - 1] = 0;
     }
 
-  rv = open_cdimage_if_needed(info_);
+  game_info_path_save_path(content_path);
+
+  rv = open_cdimage_path(content_path);
   if(rv == -1)
     return false;
 
-  ode_root_set_for_content(info_);
+  ode_root_set_for_path(content_path);
 
   memset(&diskcb, 0, sizeof(diskcb));
   diskcb.set_eject_state = disk_set_eject_state;

@@ -1,13 +1,17 @@
 /* Disk control through the core's libretro entry points.
  *
- *    disk_control_test <core.so> <disc1.cue> <disc2.cue> <game.iso> <missing.cue>
+ *    disk_control_test <core.so> <disc1.cue> <disc2.cue> <disc3.cue> \
+ *       <game.iso> <missing.cue> <corrupt.cue> [<disc1.chd> <disc2.chd>]
  *
  * Loads the core the way a frontend does (dlopen, retro_set_environment,
  * retro_init, retro_load_game), captures the extended disk control
- * interface the core registers, and drives it: the image list, the tray
- * state, a stateful swap to a second disc, a swap back, and a failed swap
- * that must leave the tray open and the old media usable.  A raw ISO is
- * loaded as well, so the CUE/BIN and ISO paths are both exercised.
+ * interface the core registers, and drives it.  Besides the image list and
+ * the tray state it runs frames, so a swap happens while the 3DO is reading
+ * the disc, and it compares the core's serialized state (CPU, RAM, NVRAM,
+ * PRNG, video and sound state; the CD-ROM state is not serialized) before
+ * and after a swap: everything but the media must be untouched.  A raw ISO
+ * is loaded too, and CHDs when the runner passes them, so the CUE/BIN, ISO
+ * and CHD paths are all exercised.
  *
  * The core is the real shared object, built by the Makefile; the harness
  * itself is built with AddressSanitizer + UBSan by tests/libretro/run.
@@ -26,7 +30,7 @@ static const char *g_system_dir;
 static const char *g_save_dir;
 static int g_shutdown;
 
-static char g_log[64 * 1024];
+static char g_log[256 * 1024];
 static size_t g_log_used;
 static int g_pass;
 static int g_fail;
@@ -146,11 +150,50 @@ struct core
 {
    void *handle;
    void (*set_environment)(retro_environment_t);
+   void (*set_video_refresh)(retro_video_refresh_t);
+   void (*set_audio_sample)(retro_audio_sample_t);
+   void (*set_audio_sample_batch)(retro_audio_sample_batch_t);
+   void (*set_input_poll)(retro_input_poll_t);
+   void (*set_input_state)(retro_input_state_t);
    void (*init)(void);
    void (*deinit)(void);
+   void (*run)(void);
    bool (*load_game)(const struct retro_game_info *);
    void  (*unload_game)(void);
+   size_t (*serialize_size)(void);
+   bool (*serialize)(void *, size_t);
+   bool (*unserialize)(const void *, size_t);
+   void *(*get_memory_data)(unsigned);
+   size_t (*get_memory_size)(unsigned);
 };
+
+static void video_cb(const void *data, unsigned width, unsigned height,
+                     size_t pitch)
+{
+   (void)data; (void)width; (void)height; (void)pitch;
+}
+
+static void audio_cb(int16_t left, int16_t right)
+{
+   (void)left; (void)right;
+}
+
+static size_t audio_batch_cb(const int16_t *data, size_t frames)
+{
+   (void)data;
+   return frames;
+}
+
+static void input_poll_cb(void)
+{
+}
+
+static int16_t input_state_cb(unsigned port, unsigned device, unsigned index,
+                              unsigned id)
+{
+   (void)port; (void)device; (void)index; (void)id;
+   return 0;
+}
 
 static int core_open(struct core *core, const char *path)
 {
@@ -163,13 +206,40 @@ static int core_open(struct core *core, const char *path)
    }
    core->set_environment = (void (*)(retro_environment_t))
       dlsym(core->handle, "retro_set_environment");
+   core->set_video_refresh = (void (*)(retro_video_refresh_t))
+      dlsym(core->handle, "retro_set_video_refresh");
+   core->set_audio_sample = (void (*)(retro_audio_sample_t))
+      dlsym(core->handle, "retro_set_audio_sample");
+   core->set_audio_sample_batch = (void (*)(retro_audio_sample_batch_t))
+      dlsym(core->handle, "retro_set_audio_sample_batch");
+   core->set_input_poll = (void (*)(retro_input_poll_t))
+      dlsym(core->handle, "retro_set_input_poll");
+   core->set_input_state = (void (*)(retro_input_state_t))
+      dlsym(core->handle, "retro_set_input_state");
    core->init = (void (*)(void))dlsym(core->handle, "retro_init");
    core->deinit = (void (*)(void))dlsym(core->handle, "retro_deinit");
+   core->run = (void (*)(void))dlsym(core->handle, "retro_run");
    core->load_game = (bool (*)(const struct retro_game_info *))
       dlsym(core->handle, "retro_load_game");
    core->unload_game = (void (*)(void))dlsym(core->handle, "retro_unload_game");
-   return core->set_environment && core->init && core->deinit
-      && core->load_game && core->unload_game;
+   core->serialize_size = (size_t (*)(void))
+      dlsym(core->handle, "retro_serialize_size");
+   core->serialize = (bool (*)(void *, size_t))
+      dlsym(core->handle, "retro_serialize");
+   core->unserialize = (bool (*)(const void *, size_t))
+      dlsym(core->handle, "retro_unserialize");
+   core->get_memory_data = (void *(*)(unsigned))
+      dlsym(core->handle, "retro_get_memory_data");
+   core->get_memory_size = (size_t (*)(unsigned))
+      dlsym(core->handle, "retro_get_memory_size");
+
+   return core->set_environment && core->set_video_refresh
+      && core->set_audio_sample && core->set_audio_sample_batch
+      && core->set_input_poll && core->set_input_state
+      && core->init && core->deinit && core->run
+      && core->load_game && core->unload_game
+      && core->serialize_size && core->serialize && core->unserialize
+      && core->get_memory_data && core->get_memory_size;
 }
 
 static int load(struct core *core, const char *path)
@@ -182,25 +252,190 @@ static int load(struct core *core, const char *path)
    return core->load_game(&info) ? 1 : 0;
 }
 
+static void run_frames(struct core *core, unsigned frames)
+{
+   unsigned i;
+   for (i = 0; i < frames; i++)
+      core->run();
+}
+
+/* Append image @path as the next disk and select it, with the tray open. */
+static int append_and_select(const char *path)
+{
+   struct retro_game_info info;
+   unsigned index;
+
+   if (!g_disk->add_image_index())
+      return 0;
+   index = g_disk->get_num_images() - 1;
+   memset(&info, 0, sizeof(info));
+   info.path = path;
+   if (!g_disk->replace_image_index(index, &info))
+      return 0;
+   return g_disk->set_image_index(index);
+}
+
+/* Compare two states chunk by chunk.  Fills @diff with the names of the
+ * chunks that differ (space separated) and returns whether ARM (the CPU)
+ * and MEM2 (RAM and NVRAM) are identical. */
+static int states_preserved(const unsigned char *a, const unsigned char *b,
+                            size_t size, char *diff, size_t diff_len)
+{
+   size_t off_a = 0;
+   size_t off_b = 0;
+   int arm_same = 0;
+   int mem_same = 0;
+
+   diff[0] = 0;
+   while (off_a + 8 <= size && off_b + 8 <= size)
+   {
+      char name_a[5];
+      char name_b[5];
+      uint32_t len_a;
+      uint32_t len_b;
+
+      memcpy(name_a, a + off_a, 4);
+      name_a[4] = 0;
+      memcpy(&len_a, a + off_a + 4, 4);
+      memcpy(name_b, b + off_b, 4);
+      name_b[4] = 0;
+      memcpy(&len_b, b + off_b + 4, 4);
+
+      if (strcmp(name_a, name_b) != 0 || len_a != len_b
+          || off_a + 8 + len_a > size || off_b + 8 + len_b > size)
+      {
+         strncat(diff, "TRUNCATED", diff_len - strlen(diff) - 1);
+         return 0;
+      }
+      if (memcmp(a + off_a + 8, b + off_b + 8, len_a) != 0)
+      {
+         if (strcmp(name_a, "ARM") == 0)
+            arm_same = 0;
+         if (strcmp(name_a, "MEM2") == 0)
+            mem_same = 0;
+         strncat(diff, name_a, diff_len - strlen(diff) - 1);
+         strncat(diff, " ", diff_len - strlen(diff) - 1);
+      }
+      else
+      {
+         if (strcmp(name_a, "ARM") == 0)
+            arm_same = 1;
+         if (strcmp(name_a, "MEM2") == 0)
+            mem_same = 1;
+      }
+      off_a += 8 + len_a;
+      off_b += 8 + len_b;
+   }
+   return arm_same && mem_same;
+}
+
+static void state_test(struct core *core, const char *disc1, const char *disc2)
+{
+   size_t size;
+   unsigned char *before;
+   unsigned char *after;
+   unsigned char *round;
+   char diff[512];
+
+   check(load(core, disc1), "state: load disc 1");
+   run_frames(core, 90);
+
+   size   = core->serialize_size();
+   before = (unsigned char *)malloc(size);
+   after  = (unsigned char *)malloc(size);
+   round  = (unsigned char *)malloc(size);
+   check(before && after && round && size > 0, "state: buffers");
+
+   check(core->serialize(before, size), "state: serialize before the swap");
+
+   check(g_disk->set_eject_state(true), "state: eject");
+   check(append_and_select(disc2), "state: append and select disc 2");
+   check(g_disk->set_eject_state(false), "state: insert disc 2");
+
+   check(core->serialize(after, size), "state: serialize after the swap");
+   check(states_preserved(before, after, size, diff, sizeof(diff)),
+         "state: CPU (ARM) and RAM/NVRAM (MEM2) unchanged by the swap");
+   if (diff[0])
+      printf("INFO: chunks that differ after the swap: %s\n", diff);
+   else
+      printf("INFO: every serialized chunk is identical after the swap\n");
+
+   check(core->unserialize(before, size), "state: the pre-swap state loads");
+   check(core->serialize(round, size), "state: re-serialize it");
+   check(memcmp(before, round, size) == 0, "state: it round-trips byte for byte");
+
+   free(before);
+   free(after);
+   free(round);
+   core->unload_game();
+}
+
+static void write_text(const char *path, const char *text)
+{
+   FILE *f = fopen(path, "wb");
+   if (f)
+   {
+      fwrite(text, 1, strlen(text), f);
+      fclose(f);
+   }
+}
+
+static void copy_file(const char *src, const char *dst)
+{
+   FILE *in = fopen(src, "rb");
+   FILE *out = in ? fopen(dst, "wb") : NULL;
+   char buf[4096];
+   size_t n;
+
+   if (!in || !out)
+   {
+      if (in)
+         fclose(in);
+      if (out)
+         fclose(out);
+      return;
+   }
+   while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+      fwrite(buf, 1, n, out);
+   fclose(in);
+   fclose(out);
+}
+
 int main(int argc, char **argv)
 {
    struct core core;
    struct retro_game_info info;
+   static char save_dir[4096];
+   const char *slash;
+   int i;
 
-   if (argc < 6)
+   if (argc < 8)
    {
-      fprintf(stderr, "usage: %s <core.so> <disc1.cue> <disc2.cue> <game.iso> <missing.cue>\n",
+      fprintf(stderr, "usage: %s <core.so> <disc1.cue> <disc2.cue> <disc3.cue> "
+            "<game.iso> <missing.cue> <corrupt.cue> [<disc1.chd> <disc2.chd>]\n",
             argv[0]);
       return 2;
    }
 
-   g_system_dir = "/tmp";
-   g_save_dir   = "/tmp";
+   /* Saves go next to the test discs, in the runner's work directory. */
+   strncpy(save_dir, argv[2], sizeof(save_dir) - 1);
+   slash = strrchr(save_dir, '/');
+   if (slash)
+      save_dir[slash - save_dir] = 0;
+   else
+      strcpy(save_dir, ".");
+   g_system_dir = save_dir;
+   g_save_dir   = save_dir;
 
    if (!core_open(&core, argv[1]))
       return 1;
 
    core.set_environment(env_cb);
+   core.set_video_refresh(video_cb);
+   core.set_audio_sample(audio_cb);
+   core.set_audio_sample_batch(audio_batch_cb);
+   core.set_input_poll(input_poll_cb);
+   core.set_input_state(input_state_cb);
    core.init();
 
    /* ---- one disc, then a second appended ---- */
@@ -245,7 +480,7 @@ int main(int argc, char **argv)
 
    /* ---- a bad image fails, leaves the tray open, media still usable ---- */
    check(g_disk->add_image_index(), "append a bad image slot");
-   info.path = argv[5];
+   info.path = argv[6];
    check(g_disk->replace_image_index(2, &info), "fill slot 2 with a bad path");
    check(g_disk->set_eject_state(true), "eject before the bad insert");
    check(g_disk->set_image_index(2), "select the bad image");
@@ -258,11 +493,193 @@ int main(int argc, char **argv)
 
    core.unload_game();
 
-   /* ---- a raw ISO loads too ---- */
-   check(load(&core, argv[4]), "load a raw ISO");
-   check(g_disk != NULL && g_disk->get_num_images() == 1, "ISO: one image");
-   check(path_is(0, argv[4]), "ISO: image 0 is the ISO");
+   /* ---- three more discs, cycled back and forth ---- */
+   check(load(&core, argv[2]), "multi: load disc 1");
+   check(append_and_select(argv[3]), "multi: append disc 2");
+   check(append_and_select(argv[4]), "multi: append disc 3");
+   check(g_disk->get_num_images() == 3, "multi: three images");
+   check(g_disk->add_image_index(), "multi: a fourth slot");
+   info.path = argv[2];
+   check(g_disk->replace_image_index(3, &info), "multi: slot 3 is disc 1 again");
+   check(g_disk->get_num_images() == 4, "multi: four images");
+   log_clear();
+   for (i = 0; i < 4; i++)
+   {
+      check(g_disk->set_eject_state(true), "multi: eject");
+      check(g_disk->set_image_index((unsigned)i), "multi: select");
+      check(g_disk->set_eject_state(false), "multi: insert");
+   }
+   check(log_count("stateful swapped image") == 4, "multi: four swaps");
    core.unload_game();
+
+   /* ---- swapping while the 3DO is reading the disc ---- */
+   check(load(&core, argv[2]), "busy: load disc 1");
+   run_frames(&core, 60);
+   check(append_and_select(argv[3]), "busy: append disc 2");
+   check(g_disk->set_eject_state(true), "busy: eject");
+   check(g_disk->set_eject_state(false), "busy: insert");
+   run_frames(&core, 30);
+   check(log_count("stateful swapped image") >= 1, "busy: the swap happened");
+   check(g_disk->set_eject_state(true), "busy: eject again");
+   check(g_disk->set_image_index(0), "busy: back to disc 1");
+   check(g_disk->set_eject_state(false), "busy: insert disc 1");
+   run_frames(&core, 30);
+   check(1, "busy: frames after the swaps did not crash");
+   core.unload_game();
+
+   /* ---- CPU, RAM and NVRAM are untouched by a swap ---- */
+   state_test(&core, argv[2], argv[3]);
+
+   /* ---- many swaps in a row (leaks show under ASan at exit) ---- */
+   check(load(&core, argv[2]), "repeat: load disc 1");
+   check(append_and_select(argv[3]), "repeat: append disc 2");
+   for (i = 0; i < 20; i++)
+   {
+      check(g_disk->set_eject_state(true), "repeat: eject");
+      check(g_disk->set_image_index((unsigned)(i & 1)), "repeat: select");
+      check(g_disk->set_eject_state(false), "repeat: insert");
+   }
+   core.unload_game();
+
+   /* ---- swap bookkeeping does not leak across content loads ---- */
+   check(load(&core, argv[2]), "reload: load disc 1");
+   check(append_and_select(argv[3]), "reload: append disc 2");
+   check(g_disk->set_eject_state(true), "reload: eject");
+   check(g_disk->set_eject_state(false), "reload: insert disc 2");
+   core.unload_game();
+   check(load(&core, argv[2]), "reload: load disc 1 again");
+   check(append_and_select(argv[3]), "reload: append disc 2 again");
+   log_clear();
+   check(g_disk->set_eject_state(true), "reload: eject again");
+   check(g_disk->set_eject_state(false), "reload: insert disc 2 again");
+   check(log_count("stateful swapped image") == 1,
+         "reload: a new content load forgets the old swap");
+   core.unload_game();
+
+   /* ---- replacing the image in the drive forces a new swap ---- */
+   check(load(&core, argv[2]), "replace: load disc 1");
+   check(append_and_select(argv[3]), "replace: append disc 2");
+   check(g_disk->set_eject_state(true), "replace: eject");
+   check(g_disk->set_eject_state(false), "replace: insert disc 2");
+   info.path = argv[4];
+   check(g_disk->replace_image_index(1, &info), "replace: slot 1 is now disc 3");
+   log_clear();
+   check(g_disk->set_eject_state(true), "replace: eject again");
+   check(g_disk->set_eject_state(false), "replace: insert disc 3");
+   check(log_count("stateful swapped image") == 1,
+         "replace: a replaced image is opened, not skipped");
+   check(log_count("disc3.cue") >= 1, "replace: the swap opened disc 3");
+   core.unload_game();
+
+   /* ---- a raw ISO loads too ---- */
+   check(load(&core, argv[5]), "load a raw ISO");
+   check(g_disk != NULL && g_disk->get_num_images() == 1, "ISO: one image");
+   check(path_is(0, argv[5]), "ISO: image 0 is the ISO");
+   core.unload_game();
+
+   /* ---- a corrupt image is refused ---- */
+   check(!load(&core, argv[7]), "a corrupt image fails to load");
+
+   /* ---- CHD: initial load, CHD->CHD, CHD->CUE, CUE->CHD ---- */
+   if (argc >= 10)
+   {
+      check(load(&core, argv[8]), "CHD: load disc 1 as CHD");
+      check(g_disk && g_disk->get_num_images() == 1, "CHD: one image");
+      check(append_and_select(argv[9]), "CHD: append disc 2 as CHD");
+      log_clear();
+      check(g_disk->set_eject_state(true), "CHD: eject");
+      check(g_disk->set_eject_state(false), "CHD: insert (CHD -> CHD)");
+      check(log_count("stateful swapped image") == 1, "CHD: CHD->CHD swap");
+      check(append_and_select(argv[2]), "CHD: append disc 1 as CUE");
+      check(g_disk->set_eject_state(true), "CHD: eject");
+      check(g_disk->set_eject_state(false), "CHD: insert (CHD -> CUE)");
+      check(log_count("stateful swapped image") == 2, "CHD: CHD->CUE swap");
+      check(append_and_select(argv[9]), "CHD: append disc 2 as CHD again");
+      check(g_disk->set_eject_state(true), "CHD: eject");
+      check(g_disk->set_eject_state(false), "CHD: insert (CUE -> CHD)");
+      check(log_count("stateful swapped image") == 3, "CHD: CUE->CHD swap");
+      core.unload_game();
+
+      state_test(&core, argv[8], argv[9]);
+   }
+   else
+      printf("SKIP: CHD checks (no CHD images given)\n");
+
+   /* ---- M3U playlists ---- */
+   {
+      char m3u[4096];
+      char tmp[4096];
+      char spaced[4096];
+      char japanese[4096];
+
+      snprintf(m3u, sizeof(m3u), "%s/relative.m3u", save_dir);
+      write_text(m3u, "disc1.cue\ndisc2.cue\n");
+      check(load(&core, m3u), "M3U: relative entries load");
+      check(g_disk && g_disk->get_num_images() == 2, "M3U: two images");
+      check(path_is(0, argv[2]) && path_is(1, argv[3]),
+            "M3U: entries resolved against the playlist");
+      check(g_disk->set_eject_state(true), "M3U: eject");
+      check(g_disk->set_image_index(1), "M3U: select disc 2");
+      check(g_disk->set_eject_state(false), "M3U: insert disc 2");
+      core.unload_game();
+
+      snprintf(m3u, sizeof(m3u), "%s/absolute.m3u", save_dir);
+      snprintf(tmp, sizeof(tmp), "%s\n%s\n", argv[2], argv[3]);
+      write_text(m3u, tmp);
+      check(load(&core, m3u), "M3U: absolute entries load");
+      check(g_disk && g_disk->get_num_images() == 2, "M3U: absolute two images");
+      check(path_is(0, argv[2]) && path_is(1, argv[3]),
+            "M3U: absolute entries kept");
+      core.unload_game();
+
+      snprintf(m3u, sizeof(m3u), "%s/crlf.m3u", save_dir);
+      write_text(m3u, "#EXTM3U\r\n\r\n  disc1.cue  \r\ndisc2.cue\r\n");
+      check(load(&core, m3u), "M3U: CRLF, comments and blanks load");
+      check(g_disk && g_disk->get_num_images() == 2, "M3U: CRLF two images");
+      check(path_is(0, argv[2]) && path_is(1, argv[3]),
+            "M3U: CRLF lines trimmed");
+      core.unload_game();
+
+      snprintf(spaced, sizeof(spaced), "%s/disc 2 (space).cue", save_dir);
+      snprintf(japanese, sizeof(japanese), "%s/\343\203\207\343\202\243\343\202\271\343\202\2572.cue", save_dir);
+      copy_file(argv[3], spaced);
+      copy_file(argv[3], japanese);
+      snprintf(m3u, sizeof(m3u), "%s/names.m3u", save_dir);
+      snprintf(tmp, sizeof(tmp), "disc 2 (space).cue\n\343\203\207\343\202\243\343\202\271\343\202\2572.cue\n");
+      write_text(m3u, tmp);
+      check(load(&core, m3u), "M3U: spaces and UTF-8 names load");
+      check(g_disk && g_disk->get_num_images() == 2, "M3U: named two images");
+      check(path_is(0, spaced) && path_is(1, japanese),
+            "M3U: names kept whole");
+      core.unload_game();
+
+      snprintf(m3u, sizeof(m3u), "%s/missing-entry.m3u", save_dir);
+      snprintf(tmp, sizeof(tmp), "%s\n%s\n", argv[6], argv[3]);
+      write_text(m3u, tmp);
+      check(load(&core, m3u), "M3U: a missing entry is skipped");
+      check(g_disk && g_disk->get_num_images() == 1, "M3U: one image left");
+      check(path_is(0, argv[3]), "M3U: the good entry is the image");
+      core.unload_game();
+
+      snprintf(m3u, sizeof(m3u), "%s/all-missing.m3u", save_dir);
+      snprintf(tmp, sizeof(tmp), "%s\n", argv[6]);
+      write_text(m3u, tmp);
+      check(!load(&core, m3u), "M3U: a playlist with no usable image fails");
+
+      if (argc >= 10)
+      {
+         snprintf(m3u, sizeof(m3u), "%s/mixed.m3u", save_dir);
+         snprintf(tmp, sizeof(tmp), "%s\n%s\n", argv[2], argv[9]);
+         write_text(m3u, tmp);
+         check(load(&core, m3u), "M3U: CUE and CHD together load");
+         check(g_disk && g_disk->get_num_images() == 2,
+               "M3U: mixed two images");
+         check(g_disk->set_eject_state(true), "M3U: mixed eject");
+         check(g_disk->set_image_index(1), "M3U: mixed select CHD");
+         check(g_disk->set_eject_state(false), "M3U: mixed insert CHD");
+         core.unload_game();
+      }
+   }
 
    check(!g_shutdown, "the core did not ask to shut down");
 
