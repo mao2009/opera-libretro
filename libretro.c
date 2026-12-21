@@ -56,12 +56,27 @@ static void ode_root_set_for_path(const char *path_);
 
 #define DISK_MAX 16
 static char       g_DISK_PATHS[DISK_MAX][PATH_MAX_LENGTH];
+static char       g_DISK_LABELS[DISK_MAX][128];
 static unsigned   g_DISK_COUNT = 0;
 static unsigned   g_DISK_INDEX = 0;
 static bool       g_DISK_EJECTED = false;
-static unsigned   g_DISK_LAST_SWAPPED = 0;
-static bool       g_DISK_HAVE_SWAPPED = false;
-static char       g_DISK_LABELS[DISK_MAX][128];
+/* g_DISK_MEDIA_INDEX names the image last put in the drive while
+ * g_DISK_MEDIA_LOADED. Opening the tray empties the drive but keeps the
+ * record, so reinserting the same disc restores its media instead of
+ * reopening it. g_DISK_INDEX is what the frontend selected, which can
+ * differ while the tray is open. */
+static bool       g_DISK_MEDIA_LOADED = false;
+static unsigned   g_DISK_MEDIA_INDEX = 0;
+static bool       g_DISK_CONTENT_LOADED = false;
+/* set_initial_image() comes before the content, so its choice waits
+ * for the image list retro_load_game builds. */
+static bool       g_DISK_PENDING_VALID = false;
+static unsigned   g_DISK_PENDING_INDEX = 0;
+static char       g_DISK_PENDING_PATH[PATH_MAX_LENGTH];
+static struct retro_disk_control_ext_callback g_DISK_CB;
+static struct retro_disk_control_callback     g_DISK_BASIC_CB;
+
+static void disk_control_register(void);
 
 static
 void
@@ -141,6 +156,9 @@ retro_set_environment(retro_environment_t cb_)
   libretro_init_core_options();
   libretro_set_core_options();
   retro_environment_set_support_no_game();
+  /* Before content load, so the frontend can offer the last-used disc
+   * through set_initial_image(). */
+  disk_control_register();
 }
 
 void
@@ -476,7 +494,7 @@ cdimage_ode_launch(const char *path_)
   game_info_path_save_path(path_);
   /* The drive now holds an image the disc list does not name: a later
    * insert at the old index must reopen instead of restoring it. */
-  g_DISK_HAVE_SWAPPED = false;
+  g_DISK_MEDIA_LOADED = false;
 
   retro_log_printf_cb(RETRO_LOG_INFO,
                       "[Opera]: ODE launched image - %s\n",
@@ -520,8 +538,8 @@ media_swap_stateful(const char *path_)
   CDIMAGE = next;
   cdimage_set_sector(0);
 
-  game_info_path_save_path(path_);
-
+  /* The NVRAM identity stays the content's: a multi-disc game keeps one
+   * save across its discs. Only the media path moves. */
   ode_root_set_for_path(path_);
 
   opera_cdrom_media_load(opera_cdrom_device_get());
@@ -539,28 +557,32 @@ disk_set_eject_state(bool ejected_)
   if(ejected_ == g_DISK_EJECTED)
     return true;
 
+  if(!g_DISK_CONTENT_LOADED)
+    return false;
+
   if(ejected_)
     {
       g_DISK_EJECTED = true;
+      /* The drive is emptied, but g_DISK_MEDIA_INDEX still names the
+       * image it held: inserting it again restores it without a reopen. */
       opera_cdrom_media_eject(opera_cdrom_device_get());
       return true;
     }
 
-  /* Closing tray: perform stateful swap, skipping the reopen if the
-   * same index was already swapped in. The eject above still emptied
-   * the drive, so the media has to be put back even when the image is
-   * not reopened. */
+  /* Closing the tray. If the selected image is already in the drive the
+   * image is not reopened, but the eject above still emptied the drive, so
+   * its media has to be put back. */
   if(g_DISK_INDEX < g_DISK_COUNT)
     {
-      if(!(g_DISK_HAVE_SWAPPED && g_DISK_LAST_SWAPPED == g_DISK_INDEX))
+      if(!(g_DISK_MEDIA_LOADED && g_DISK_MEDIA_INDEX == g_DISK_INDEX))
         {
           if(media_swap_stateful(g_DISK_PATHS[g_DISK_INDEX]) != 0)
             {
               g_DISK_EJECTED = true;
               return false;
             }
-          g_DISK_LAST_SWAPPED = g_DISK_INDEX;
-          g_DISK_HAVE_SWAPPED = true;
+          g_DISK_MEDIA_INDEX  = g_DISK_INDEX;
+          g_DISK_MEDIA_LOADED = true;
         }
       else
         opera_cdrom_media_load(opera_cdrom_device_get());
@@ -587,8 +609,20 @@ static
 bool
 disk_set_image_index(unsigned index_)
 {
-  if(index_ >= g_DISK_COUNT)
+  if(!g_DISK_EJECTED)
     return false;
+
+  /* An index past the list is the frontend saying no disc is inserted:
+   * the tray is open, so there is nothing else to do. */
+  if(index_ >= g_DISK_COUNT)
+    {
+      g_DISK_INDEX = index_;
+      return true;
+    }
+
+  if(g_DISK_PATHS[index_][0] == 0)
+    return false;
+
   g_DISK_INDEX = index_;
   return true;
 }
@@ -606,8 +640,45 @@ disk_replace_image_index(unsigned index_, const struct retro_game_info *info_)
 {
   unsigned i;
 
-  if(index_ >= DISK_MAX || info_ == NULL || info_->path == NULL)
+  if(!g_DISK_EJECTED || index_ >= DISK_MAX)
     return false;
+
+  if(info_ == NULL)
+    {
+      /* Remove the entry and shift the rest down, as the frontend's own
+       * list does. */
+      if(index_ >= g_DISK_COUNT)
+        return false;
+      for(i = index_; i + 1 < g_DISK_COUNT; i++)
+        {
+          strlcpy(g_DISK_PATHS[i], g_DISK_PATHS[i + 1], PATH_MAX_LENGTH);
+          strlcpy(g_DISK_LABELS[i], g_DISK_LABELS[i + 1], sizeof(g_DISK_LABELS[i]));
+        }
+      g_DISK_COUNT--;
+      g_DISK_PATHS[g_DISK_COUNT][0] = 0;
+      g_DISK_LABELS[g_DISK_COUNT][0] = 0;
+      if(g_DISK_MEDIA_LOADED)
+        {
+          if(g_DISK_MEDIA_INDEX == index_)
+            g_DISK_MEDIA_LOADED = false;
+          else if(g_DISK_MEDIA_INDEX > index_)
+            g_DISK_MEDIA_INDEX--;
+        }
+      if(g_DISK_INDEX > index_)
+        g_DISK_INDEX--;
+      else if(g_DISK_INDEX >= g_DISK_COUNT)
+        g_DISK_INDEX = g_DISK_COUNT;
+      return true;
+    }
+
+  if(info_->path == NULL)
+    return false;
+  if(strlen(info_->path) >= PATH_MAX_LENGTH)
+    {
+      retro_log_printf_cb(RETRO_LOG_ERROR,
+                          "[Opera]: disc path too long - %s\n", info_->path);
+      return false;
+    }
   if(index_ >= g_DISK_COUNT)
     {
       for(i = g_DISK_COUNT; i <= index_; i++)
@@ -617,12 +688,12 @@ disk_replace_image_index(unsigned index_, const struct retro_game_info *info_)
         }
       g_DISK_COUNT = index_ + 1;
     }
-  strncpy(g_DISK_PATHS[index_], info_->path, PATH_MAX_LENGTH - 1);
-  g_DISK_PATHS[index_][PATH_MAX_LENGTH - 1] = 0;
+  strlcpy(g_DISK_PATHS[index_], info_->path, PATH_MAX_LENGTH);
+  g_DISK_LABELS[index_][0] = 0;
   /* The path in the drive is no longer this entry's: a later insert at
    * this index has to open the new image. */
-  if(g_DISK_HAVE_SWAPPED && g_DISK_LAST_SWAPPED == index_)
-    g_DISK_HAVE_SWAPPED = false;
+  if(g_DISK_MEDIA_LOADED && g_DISK_MEDIA_INDEX == index_)
+    g_DISK_MEDIA_LOADED = false;
   return true;
 }
 
@@ -654,13 +725,99 @@ static
 bool
 disk_get_image_label(unsigned index_, char *label_, size_t len_)
 {
-  if(index_ >= g_DISK_COUNT || label_ == NULL || len_ == 0)
+  const char *base;
+
+  if(index_ >= g_DISK_COUNT || label_ == NULL || len_ == 0
+     || g_DISK_PATHS[index_][0] == 0)
     return false;
+
+  /* The label is the file name without its extension, made once and
+   * dropped whenever the path changes. */
   if(g_DISK_LABELS[index_][0] == 0)
-    return false;
-  strncpy(label_, g_DISK_LABELS[index_], len_ - 1);
-  label_[len_ - 1] = 0;
+    {
+      base = path_basename(g_DISK_PATHS[index_]);
+      if(base == NULL)
+        return false;
+      strlcpy(g_DISK_LABELS[index_], base, sizeof(g_DISK_LABELS[index_]));
+      path_remove_extension(g_DISK_LABELS[index_]);
+    }
+
+  strlcpy(label_, g_DISK_LABELS[index_], len_);
   return true;
+}
+
+static
+bool
+disk_set_initial_image(unsigned index_, const char *path_)
+{
+  if(index_ >= DISK_MAX)
+    return false;
+
+  /* The image list does not exist yet: remember the choice and let
+   * retro_load_game validate it against the list it builds. */
+  g_DISK_PENDING_INDEX = index_;
+  g_DISK_PENDING_VALID = true;
+  if(path_ != NULL)
+    strlcpy(g_DISK_PENDING_PATH, path_, sizeof(g_DISK_PENDING_PATH));
+  else
+    g_DISK_PENDING_PATH[0] = 0;
+  return true;
+}
+
+static
+void
+disk_pending_clear(void)
+{
+  g_DISK_PENDING_VALID = false;
+  g_DISK_PENDING_PATH[0] = 0;
+}
+
+static
+void
+disk_state_reset(void)
+{
+  g_DISK_COUNT        = 0;
+  g_DISK_INDEX        = 0;
+  g_DISK_EJECTED      = false;
+  g_DISK_MEDIA_LOADED = false;
+  g_DISK_MEDIA_INDEX  = 0;
+  g_DISK_CONTENT_LOADED = false;
+  memset(g_DISK_PATHS, 0, sizeof(g_DISK_PATHS));
+  memset(g_DISK_LABELS, 0, sizeof(g_DISK_LABELS));
+}
+
+static
+void
+disk_control_register(void)
+{
+  memset(&g_DISK_CB, 0, sizeof(g_DISK_CB));
+  g_DISK_CB.set_eject_state     = disk_set_eject_state;
+  g_DISK_CB.get_eject_state     = disk_get_eject_state;
+  g_DISK_CB.get_image_index     = disk_get_image_index;
+  g_DISK_CB.set_image_index     = disk_set_image_index;
+  g_DISK_CB.get_num_images      = disk_get_num_images;
+  g_DISK_CB.replace_image_index = disk_replace_image_index;
+  g_DISK_CB.add_image_index     = disk_add_image_index;
+  g_DISK_CB.set_initial_image   = disk_set_initial_image;
+  g_DISK_CB.get_image_path      = disk_get_image_path;
+  g_DISK_CB.get_image_label     = disk_get_image_label;
+
+  if(!retro_environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE,
+                           &g_DISK_CB))
+    {
+      /* Older frontends know only the basic interface: offer it too,
+       * without the initial-image/path/label calls. */
+      memset(&g_DISK_BASIC_CB, 0, sizeof(g_DISK_BASIC_CB));
+      g_DISK_BASIC_CB.set_eject_state     = disk_set_eject_state;
+      g_DISK_BASIC_CB.get_eject_state     = disk_get_eject_state;
+      g_DISK_BASIC_CB.get_image_index     = disk_get_image_index;
+      g_DISK_BASIC_CB.set_image_index     = disk_set_image_index;
+      g_DISK_BASIC_CB.get_num_images      = disk_get_num_images;
+      g_DISK_BASIC_CB.replace_image_index = disk_replace_image_index;
+      g_DISK_BASIC_CB.add_image_index     = disk_add_image_index;
+      retro_environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE,
+                           &g_DISK_BASIC_CB);
+    }
 }
 
 static
@@ -688,9 +845,9 @@ ode_root_set_for_path(const char *path_)
  * RetroArch hands a need_fullpath core the playlist itself, so the core
  * registers the images and loads the first one. A listed file that is
  * gone is skipped with a warning: one stale entry must not make the
- * remaining discs unusable. The playlist path is kept as the content
- * identity only through the first image, matching the single-disc case:
- * NVRAM is saved for the image that is in the drive.
+ * remaining discs unusable. The NVRAM identity stays the content's path
+ * (the playlist for a multi-disc game), so swapping discs does not move
+ * the save file.
  */
 static
 bool
@@ -706,14 +863,39 @@ content_path_is_m3u(const char *path_)
 }
 
 static
+bool
+content_path_is_usable(const char *path_)
+{
+  RFILE *f;
+
+  if((path_ == NULL) || path_is_directory(path_))
+    return false;
+  f = filestream_open(path_,
+                      RETRO_VFS_FILE_ACCESS_READ,
+                      RETRO_VFS_FILE_ACCESS_HINT_NONE);
+  if(f == NULL)
+    return false;
+  filestream_close(f);
+  return true;
+}
+
+static
 int
 content_m3u_load(const char *m3u_path_)
 {
   RFILE *f;
   char m3u_dir[PATH_MAX_LENGTH];
-  char line[PATH_MAX_LENGTH];
+  char *line;
+  bool first = true;
+  bool truncated = false;
   unsigned count = 0;
 
+  if(strlen(m3u_path_) >= sizeof(m3u_dir))
+    {
+      retro_log_printf_cb(RETRO_LOG_ERROR,
+                          "[Opera]: playlist path too long - %s\n", m3u_path_);
+      return -1;
+    }
   strlcpy(m3u_dir, m3u_path_, sizeof(m3u_dir));
   path_basedir(m3u_dir);
 
@@ -727,18 +909,21 @@ content_m3u_load(const char *m3u_path_)
       return -1;
     }
 
-  while((count < DISK_MAX) && (filestream_gets(f, line, sizeof(line)) != NULL))
+  /* getline() grows with the line: a long entry is never split into a
+   * second, bogus disc. */
+  while((line = filestream_getline(f)) != NULL)
     {
       char  *p = line;
       char   path[PATH_MAX_LENGTH];
       size_t len;
 
       /* A UTF-8 BOM before the first entry is not part of the path. */
-      if(   (count == 0)
+      if(   first
          && ((unsigned char)p[0] == 0xEF)
          && ((unsigned char)p[1] == 0xBB)
          && ((unsigned char)p[2] == 0xBF))
         p += 3;
+      first = false;
 
       len = strlen(p);
       while((len > 0) && (isspace((unsigned char)p[len - 1]) != 0))
@@ -747,44 +932,59 @@ content_m3u_load(const char *m3u_path_)
         p++;
 
       if((*p == 0) || (*p == '#'))
-        continue;
+        {
+          free(line);
+          continue;
+        }
+
+      if(count >= DISK_MAX)
+        {
+          truncated = true;
+          free(line);
+          break;
+        }
 
       if(path_is_absolute(p))
-        strlcpy(path, p, sizeof(path));
-      else
-        fill_pathname_join(path, m3u_dir, p, sizeof(path));
+        {
+          if(strlen(p) >= sizeof(path))
+            {
+              retro_log_printf_cb(RETRO_LOG_WARN,
+                                  "[Opera]: playlist entry too long, skipped - %s\n",
+                                  p);
+              free(line);
+              continue;
+            }
+          strlcpy(path, p, sizeof(path));
+        }
+      else if(fill_pathname_join(path, m3u_dir, p, sizeof(path)) >= sizeof(path))
+        {
+          retro_log_printf_cb(RETRO_LOG_WARN,
+                              "[Opera]: playlist entry too long, skipped - %s\n",
+                              p);
+          free(line);
+          continue;
+        }
 
-      if(!path_is_valid(path) || path_is_directory(path))
+      if(!content_path_is_usable(path))
         {
           retro_log_printf_cb(RETRO_LOG_WARN,
                               "[Opera]: playlist entry missing or a directory, skipped - %s\n",
                               path);
+          free(line);
           continue;
         }
 
       strlcpy(g_DISK_PATHS[count], path, PATH_MAX_LENGTH);
       count++;
-    }
-
-  /* Say so when the list was cut at DISK_MAX: a silently dropped disc
-   * looks like a playlist that only lists a few. */
-  if(count == DISK_MAX)
-    {
-      while(filestream_gets(f, line, sizeof(line)) != NULL)
-        {
-          char *p = line;
-          while(isspace((unsigned char)*p) != 0)
-            p++;
-          if((*p == 0) || (*p == '#'))
-            continue;
-          retro_log_printf_cb(RETRO_LOG_WARN,
-                              "[Opera]: playlist has more than %d images, the rest is ignored\n",
-                              DISK_MAX);
-          break;
-        }
+      free(line);
     }
 
   filestream_close(f);
+
+  if(truncated)
+    retro_log_printf_cb(RETRO_LOG_WARN,
+                        "[Opera]: playlist has more than %d images, the rest is ignored\n",
+                        DISK_MAX);
 
   if(count == 0)
     {
@@ -820,25 +1020,17 @@ retro_load_game(const struct retro_game_info *info_)
 {
   int rv;
   const char *content_path;
-  struct retro_disk_control_ext_callback diskcb;
+  const char *identity_path;
 
   content_runtime_reset();
+  disk_state_reset();
 
-  /* Initialize the image list: one image for plain content, every entry
-   * of an M3U playlist otherwise. */
-  g_DISK_COUNT = 0;
-  g_DISK_INDEX = 0;
-  g_DISK_EJECTED = false;
-  /* Nothing of the previous content's disc list may show through a
-   * slot the new content never fills. */
-  memset(g_DISK_PATHS, 0, sizeof(g_DISK_PATHS));
-  memset(g_DISK_LABELS, 0, sizeof(g_DISK_LABELS));
-  /* The content load itself puts image 0 in the drive: no index counts
-   * as already swapped, whatever a previous game left behind. */
-  g_DISK_HAVE_SWAPPED = false;
-  g_DISK_LAST_SWAPPED = 0;
-
+  /* Build the image list: one image for plain content, every entry of
+   * an M3U playlist otherwise. */
   content_path = (info_ != NULL) ? info_->path : NULL;
+  /* NVRAM belongs to the content: the playlist for a multi-disc game,
+   * so choosing another disc does not move the save file. */
+  identity_path = content_path;
   if(content_path_is_m3u(content_path))
     {
       if(content_m3u_load(content_path) != 0)
@@ -847,41 +1039,57 @@ retro_load_game(const struct retro_game_info *info_)
     }
   else if(content_path != NULL)
     {
+      if(strlen(content_path) >= PATH_MAX_LENGTH)
+        {
+          retro_log_printf_cb(RETRO_LOG_ERROR,
+                              "[Opera]: content path too long - %s\n",
+                              content_path);
+          return false;
+        }
       g_DISK_COUNT = 1;
-      strncpy(g_DISK_PATHS[0], content_path, PATH_MAX_LENGTH - 1);
-      g_DISK_PATHS[0][PATH_MAX_LENGTH - 1] = 0;
+      strlcpy(g_DISK_PATHS[0], content_path, PATH_MAX_LENGTH);
+    }
+
+  /* The frontend may have asked for a disc before the list existed. Use
+   * it only when the playlist still matches, else start from disc 1. */
+  if(g_DISK_PENDING_VALID)
+    {
+      if(   (g_DISK_PENDING_INDEX < g_DISK_COUNT)
+         && (   (g_DISK_PENDING_PATH[0] == 0)
+             || (strcmp(g_DISK_PENDING_PATH, g_DISK_PATHS[g_DISK_PENDING_INDEX]) == 0)))
+        {
+          g_DISK_INDEX = g_DISK_PENDING_INDEX;
+          content_path = g_DISK_PATHS[g_DISK_INDEX];
+        }
+      else
+        retro_log_printf_cb(RETRO_LOG_WARN,
+                            "[Opera]: initial disc %u does not match the playlist, using disc 1\n",
+                            g_DISK_PENDING_INDEX + 1);
+      disk_pending_clear();
     }
 
   rv = open_cdimage_path(content_path);
   if(rv == -1)
-    return false;
+    {
+      disk_state_reset();
+      return false;
+    }
 
-  game_info_path_save_path(content_path);
+  game_info_path_save_path(identity_path);
 
   ode_root_set_for_path(content_path);
 
-  memset(&diskcb, 0, sizeof(diskcb));
-  diskcb.set_eject_state = disk_set_eject_state;
-  diskcb.get_eject_state = disk_get_eject_state;
-  diskcb.get_image_index = disk_get_image_index;
-  diskcb.set_image_index = disk_set_image_index;
-  diskcb.get_num_images = disk_get_num_images;
-  diskcb.replace_image_index = disk_replace_image_index;
-  diskcb.add_image_index = disk_add_image_index;
-  /* set_initial_image is left NULL: RetroArch asks for it before the
-   * content load, but this core registers the interface during
-   * retro_load_game, and libretro.h warns it may not be called then.
-   * Advertising it would make the last-used-disc restore silently do
-   * nothing. Registering the interface earlier is a follow-up. */
-  diskcb.get_image_path = disk_get_image_path;
-  diskcb.get_image_label = disk_get_image_label;
+  /* Re-register for this content: the frontend may have cleared the
+   * interface on the previous unload. The early registration in
+   * retro_set_environment() is what lets set_initial_image() arrive. */
+  disk_control_register();
 
-  retro_environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, &diskcb);
   if(!_init_core())
     {
       content_runtime_reset();
       retro_cdimage_close(&CDIMAGE);
       game_info_path_free();
+      disk_state_reset();
       return false;
     }
 
@@ -893,12 +1101,20 @@ retro_load_game(const struct retro_game_info *info_)
       content_runtime_reset();
       retro_cdimage_close(&CDIMAGE);
       game_info_path_free();
+      opera_3do_destroy();
+      opera_mem_destroy();
+      opera_lr_opts_reset();
+      disk_state_reset();
       return false;
     }
 
   opera_lr_nvram_load(game_info_path_get(),
                       g_OPTS.nvram_shared,
                       g_OPTS.nvram_version);
+
+  g_DISK_CONTENT_LOADED = true;
+  g_DISK_MEDIA_INDEX    = g_DISK_INDEX;
+  g_DISK_MEDIA_LOADED   = true;
 
   return true;
 }
@@ -926,6 +1142,9 @@ retro_unload_game(void)
   retro_cdimage_close(&CDIMAGE);
 
   opera_lr_opts_reset();
+
+  disk_state_reset();
+  disk_pending_clear();
 }
 
 static
@@ -1074,7 +1293,9 @@ retro_init(void)
 void
 retro_deinit(void)
 {
-
+  game_info_path_free();
+  disk_state_reset();
+  disk_pending_clear();
 }
 
 static

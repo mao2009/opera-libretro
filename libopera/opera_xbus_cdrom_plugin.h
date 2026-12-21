@@ -1,6 +1,7 @@
 #ifndef LIBOPERA_XBUS_CDROM_PLUGIN_H_INCLUDED
-#include "opera_cdrom.h"
 #define LIBOPERA_XBUS_CDROM_PLUGIN_H_INCLUDED
+
+#include "opera_cdrom.h"
 
 void* xbus_cdrom_plugin(int proc_, void* data_);
 
