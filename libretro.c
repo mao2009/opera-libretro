@@ -49,6 +49,13 @@ static cdimage_t  CDIMAGE;
 static uint32_t   CDIMAGE_SECTOR;
 static char      *g_GAME_INFO_PATH = NULL;
 
+#define DISK_MAX 16
+static char       g_DISK_PATHS[DISK_MAX][PATH_MAX_LENGTH];
+static unsigned   g_DISK_COUNT = 0;
+static unsigned   g_DISK_INDEX = 0;
+static bool       g_DISK_EJECTED = false;
+static char       g_DISK_LABELS[DISK_MAX][128];
+
 static
 void
 retro_environment_set_support_no_game(void)
@@ -512,6 +519,126 @@ media_swap_stateful(const char *path_)
 }
 
 static
+bool
+disk_set_eject_state(bool ejected_)
+{
+  if(ejected_ == g_DISK_EJECTED)
+    return true;
+
+  if(ejected_)
+    {
+      g_DISK_EJECTED = true;
+      opera_cdrom_media_eject(opera_cdrom_device_get());
+      return true;
+    }
+
+  /* Closing tray: perform stateful swap if index changed. */
+  if(g_DISK_INDEX < g_DISK_COUNT)
+    {
+      if(media_swap_stateful(g_DISK_PATHS[g_DISK_INDEX]) != 0)
+        {
+          g_DISK_EJECTED = true;
+          return false;
+        }
+    }
+  g_DISK_EJECTED = false;
+  return true;
+}
+
+static
+bool
+disk_get_eject_state(void)
+{
+  return g_DISK_EJECTED;
+}
+
+static
+unsigned
+disk_get_image_index(void)
+{
+  return g_DISK_INDEX;
+}
+
+static
+bool
+disk_set_image_index(unsigned index_)
+{
+  if(index_ >= g_DISK_COUNT)
+    return false;
+  g_DISK_INDEX = index_;
+  return true;
+}
+
+static
+unsigned
+disk_get_num_images(void)
+{
+  return g_DISK_COUNT;
+}
+
+static
+bool
+disk_replace_image_index(unsigned index_, const struct retro_game_info *info_)
+{
+  if(index_ >= DISK_MAX || info_ == NULL || info_->path == NULL)
+    return false;
+  if(index_ >= g_DISK_COUNT)
+    g_DISK_COUNT = index_ + 1;
+  strncpy(g_DISK_PATHS[index_], info_->path, PATH_MAX_LENGTH - 1);
+  g_DISK_PATHS[index_][PATH_MAX_LENGTH - 1] = 0;
+  return true;
+}
+
+static
+bool
+disk_add_image_index(void)
+{
+  if(g_DISK_COUNT >= DISK_MAX)
+    return false;
+  g_DISK_COUNT++;
+  return true;
+}
+
+static
+bool
+disk_set_initial_image(unsigned index_, const char *label_)
+{
+  if(index_ >= g_DISK_COUNT)
+    return false;
+  g_DISK_INDEX = index_;
+  if(label_ != NULL)
+    {
+      strncpy(g_DISK_LABELS[index_], label_, sizeof(g_DISK_LABELS[index_]) - 1);
+      g_DISK_LABELS[index_][sizeof(g_DISK_LABELS[index_]) - 1] = 0;
+    }
+  return true;
+}
+
+static
+bool
+disk_get_image_path(unsigned index_, char *path_, size_t len_)
+{
+  if(index_ >= g_DISK_COUNT || path_ == NULL || len_ == 0)
+    return false;
+  strncpy(path_, g_DISK_PATHS[index_], len_ - 1);
+  path_[len_ - 1] = 0;
+  return true;
+}
+
+static
+bool
+disk_get_image_label(unsigned index_, char *label_, size_t len_)
+{
+  if(index_ >= g_DISK_COUNT || label_ == NULL || len_ == 0)
+    return false;
+  if(g_DISK_LABELS[index_][0] == 0)
+    return false;
+  strncpy(label_, g_DISK_LABELS[index_], len_ - 1);
+  label_[len_ - 1] = 0;
+  return true;
+}
+
+static
 void
 ode_root_set_for_content(const struct retro_game_info *info_)
 {
@@ -551,15 +678,41 @@ bool
 retro_load_game(const struct retro_game_info *info_)
 {
   int rv;
+  struct retro_disk_control_ext_callback diskcb;
 
   content_runtime_reset();
   game_info_path_save(info_);
+
+  /* Initialize single-disc image list; M3U will populate multiple. */
+  g_DISK_COUNT = 0;
+  g_DISK_INDEX = 0;
+  g_DISK_EJECTED = false;
+  if(info_ != NULL && info_->path != NULL)
+    {
+      g_DISK_COUNT = 1;
+      strncpy(g_DISK_PATHS[0], info_->path, PATH_MAX_LENGTH - 1);
+      g_DISK_PATHS[0][PATH_MAX_LENGTH - 1] = 0;
+    }
 
   rv = open_cdimage_if_needed(info_);
   if(rv == -1)
     return false;
 
   ode_root_set_for_content(info_);
+
+  memset(&diskcb, 0, sizeof(diskcb));
+  diskcb.set_eject_state = disk_set_eject_state;
+  diskcb.get_eject_state = disk_get_eject_state;
+  diskcb.get_image_index = disk_get_image_index;
+  diskcb.set_image_index = disk_set_image_index;
+  diskcb.get_num_images = disk_get_num_images;
+  diskcb.replace_image_index = disk_replace_image_index;
+  diskcb.add_image_index = disk_add_image_index;
+  diskcb.set_initial_image = disk_set_initial_image;
+  diskcb.get_image_path = disk_get_image_path;
+  diskcb.get_image_label = disk_get_image_label;
+
+  retro_environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, &diskcb);
   if(!_init_core())
     {
       content_runtime_reset();
