@@ -543,7 +543,10 @@ disk_set_eject_state(bool ejected_)
       return true;
     }
 
-  /* Closing tray: perform stateful swap, skipping if same index already swapped. */
+  /* Closing tray: perform stateful swap, skipping the reopen if the
+   * same index was already swapped in. The eject above still emptied
+   * the drive, so the media has to be put back even when the image is
+   * not reopened. */
   if(g_DISK_INDEX < g_DISK_COUNT)
     {
       if(!(g_DISK_HAVE_SWAPPED && g_DISK_LAST_SWAPPED == g_DISK_INDEX))
@@ -556,6 +559,8 @@ disk_set_eject_state(bool ejected_)
           g_DISK_LAST_SWAPPED = g_DISK_INDEX;
           g_DISK_HAVE_SWAPPED = true;
         }
+      else
+        opera_cdrom_media_load(opera_cdrom_device_get());
     }
   g_DISK_EJECTED = false;
   return true;
@@ -624,6 +629,8 @@ disk_add_image_index(void)
 {
   if(g_DISK_COUNT >= DISK_MAX)
     return false;
+  g_DISK_PATHS[g_DISK_COUNT][0] = 0;
+  g_DISK_LABELS[g_DISK_COUNT][0] = 0;
   g_DISK_COUNT++;
   return true;
 }
@@ -651,7 +658,8 @@ static
 bool
 disk_get_image_path(unsigned index_, char *path_, size_t len_)
 {
-  if(index_ >= g_DISK_COUNT || path_ == NULL || len_ == 0)
+  if(index_ >= g_DISK_COUNT || path_ == NULL || len_ == 0
+     || g_DISK_PATHS[index_][0] == 0)
     return false;
   strncpy(path_, g_DISK_PATHS[index_], len_ - 1);
   path_[len_ - 1] = 0;
@@ -762,16 +770,29 @@ content_m3u_load(const char *m3u_path_)
       else
         fill_pathname_join(path, m3u_dir, p, sizeof(path));
 
-      if(!path_is_valid(path))
+      if(!path_is_valid(path) || path_is_directory(path))
         {
           retro_log_printf_cb(RETRO_LOG_WARN,
-                              "[Opera]: playlist entry missing, skipped - %s\n",
+                              "[Opera]: playlist entry missing or a directory, skipped - %s\n",
                               path);
           continue;
         }
 
       strlcpy(g_DISK_PATHS[count], path, PATH_MAX_LENGTH);
       count++;
+    }
+
+  /* Say so when the list was cut at DISK_MAX: a silently dropped disc
+   * looks like a playlist that only lists a few. */
+  if((count == DISK_MAX) && (filestream_gets(f, line, sizeof(line)) != NULL))
+    {
+      char *p = line;
+      while(isspace((unsigned char)*p) != 0)
+        p++;
+      if((*p != 0) && (*p != '#'))
+        retro_log_printf_cb(RETRO_LOG_WARN,
+                            "[Opera]: playlist has more than %d images, the rest is ignored\n",
+                            DISK_MAX);
     }
 
   filestream_close(f);
@@ -819,6 +840,10 @@ retro_load_game(const struct retro_game_info *info_)
   g_DISK_COUNT = 0;
   g_DISK_INDEX = 0;
   g_DISK_EJECTED = false;
+  /* Nothing of the previous content's disc list may show through a
+   * slot the new content never fills. */
+  memset(g_DISK_PATHS, 0, sizeof(g_DISK_PATHS));
+  memset(g_DISK_LABELS, 0, sizeof(g_DISK_LABELS));
   /* The content load itself puts image 0 in the drive: no index counts
    * as already swapped, whatever a previous game left behind. */
   g_DISK_HAVE_SWAPPED = false;

@@ -167,10 +167,13 @@ struct core
    size_t (*get_memory_size)(unsigned);
 };
 
+static unsigned g_frames;
+
 static void video_cb(const void *data, unsigned width, unsigned height,
                      size_t pitch)
 {
    (void)data; (void)width; (void)height; (void)pitch;
+   g_frames++;
 }
 
 static void audio_cb(int16_t left, int16_t right)
@@ -523,8 +526,12 @@ int main(int argc, char **argv)
    check(g_disk->set_eject_state(true), "busy: eject again");
    check(g_disk->set_image_index(0), "busy: back to disc 1");
    check(g_disk->set_eject_state(false), "busy: insert disc 1");
-   run_frames(&core, 30);
-   check(1, "busy: frames after the swaps did not crash");
+   {
+      unsigned frames_before = g_frames;
+      log_clear();
+      run_frames(&core, 30);
+      check(g_frames > frames_before, "busy: frames still run after the swaps");
+   }
    core.unload_game();
 
    /* ---- CPU, RAM and NVRAM are untouched by a swap ---- */
@@ -680,6 +687,29 @@ int main(int argc, char **argv)
          core.unload_game();
       }
    }
+
+   /* ---- eject/insert the same index keeps the media in the drive ---- */
+   check(load(&core, argv[2]), "same-index: load disc 1");
+   run_frames(&core, 60);
+   check(g_disk->set_eject_state(true), "same-index: eject");
+   check(g_disk->set_eject_state(false), "same-index: insert the same disc");
+   log_clear();
+   run_frames(&core, 60);
+   check(log_count("disc_blocks=2400") > 0,
+         "same-index: the drive reads the disc again");
+   core.unload_game();
+
+   /* ---- a slot added after a reload has no stale path ---- */
+   check(load(&core, argv[2]), "empty slot: load disc 1");
+   core.unload_game();
+   check(load(&core, argv[2]), "empty slot: load again");
+   check(g_disk->add_image_index(), "empty slot: append");
+   {
+      char path[4096];
+      check(!g_disk->get_image_path(1, path, sizeof(path)),
+            "empty slot: get_image_path refuses the empty slot");
+   }
+   core.unload_game();
 
    check(!g_shutdown, "the core did not ask to shut down");
 
