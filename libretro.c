@@ -574,6 +574,10 @@ disk_set_eject_state(bool ejected_)
    * its media has to be put back. */
   if(g_DISK_INDEX < g_DISK_COUNT)
     {
+      /* An empty slot is not a disc: leave the tray open rather than
+       * trying to open an empty path. */
+      if(g_DISK_PATHS[g_DISK_INDEX][0] == 0)
+        return false;
       if(!(g_DISK_MEDIA_LOADED && g_DISK_MEDIA_INDEX == g_DISK_INDEX))
         {
           if(media_swap_stateful(g_DISK_PATHS[g_DISK_INDEX]) != 0)
@@ -701,11 +705,17 @@ static
 bool
 disk_add_image_index(void)
 {
+  bool no_disc;
+
   if(g_DISK_COUNT >= DISK_MAX)
     return false;
+  /* Adding a slot must not turn "no disc" into "the new empty slot". */
+  no_disc = (g_DISK_INDEX >= g_DISK_COUNT);
   g_DISK_PATHS[g_DISK_COUNT][0] = 0;
   g_DISK_LABELS[g_DISK_COUNT][0] = 0;
   g_DISK_COUNT++;
+  if(no_disc)
+    g_DISK_INDEX = g_DISK_COUNT;
   return true;
 }
 
@@ -716,8 +726,14 @@ disk_get_image_path(unsigned index_, char *path_, size_t len_)
   if(index_ >= g_DISK_COUNT || path_ == NULL || len_ == 0
      || g_DISK_PATHS[index_][0] == 0)
     return false;
-  strncpy(path_, g_DISK_PATHS[index_], len_ - 1);
-  path_[len_ - 1] = 0;
+  /* Never hand back a shortened path as if it were the image's: the
+   * frontend persists it and would later open the wrong file. */
+  if(strlen(g_DISK_PATHS[index_]) >= len_)
+    {
+      path_[0] = 0;
+      return false;
+    }
+  strlcpy(path_, g_DISK_PATHS[index_], len_);
   return true;
 }
 
@@ -750,17 +766,22 @@ static
 bool
 disk_set_initial_image(unsigned index_, const char *path_)
 {
-  if(index_ >= DISK_MAX)
+  if(index_ >= DISK_MAX || path_ == NULL || path_[0] == 0)
     return false;
+  if(strlen(path_) >= sizeof(g_DISK_PENDING_PATH))
+    {
+      retro_log_printf_cb(RETRO_LOG_WARN,
+                          "[Opera]: initial disc path too long, ignored - %s\n",
+                          path_);
+      return false;
+    }
 
   /* The image list does not exist yet: remember the choice and let
-   * retro_load_game validate it against the list it builds. */
+   * retro_load_game validate it against the list it builds. Nothing is
+   * stored until the arguments are known to be valid. */
   g_DISK_PENDING_INDEX = index_;
+  strlcpy(g_DISK_PENDING_PATH, path_, sizeof(g_DISK_PENDING_PATH));
   g_DISK_PENDING_VALID = true;
-  if(path_ != NULL)
-    strlcpy(g_DISK_PENDING_PATH, path_, sizeof(g_DISK_PENDING_PATH));
-  else
-    g_DISK_PENDING_PATH[0] = 0;
   return true;
 }
 
@@ -1047,6 +1068,7 @@ retro_load_game(const struct retro_game_info *info_)
           retro_log_printf_cb(RETRO_LOG_ERROR,
                               "[Opera]: content path too long - %s\n",
                               content_path);
+          disk_pending_clear();
           return false;
         }
       g_DISK_COUNT = 1;
@@ -1058,8 +1080,7 @@ retro_load_game(const struct retro_game_info *info_)
   if(g_DISK_PENDING_VALID)
     {
       if(   (g_DISK_PENDING_INDEX < g_DISK_COUNT)
-         && (   (g_DISK_PENDING_PATH[0] == 0)
-             || (strcmp(g_DISK_PENDING_PATH, g_DISK_PATHS[g_DISK_PENDING_INDEX]) == 0)))
+         && (strcmp(g_DISK_PENDING_PATH, g_DISK_PATHS[g_DISK_PENDING_INDEX]) == 0))
         {
           g_DISK_INDEX = g_DISK_PENDING_INDEX;
           content_path = g_DISK_PATHS[g_DISK_INDEX];
@@ -1423,3 +1444,71 @@ retro_run(void)
                          g_OPTS.video_height,
                          g_OPTS.video_width << g_OPTS.video_pitch_shift);
 }
+
+#ifdef OPERA_TEST_HOOKS
+/*
+ * Test-only entry points, built with -DOPERA_TEST_HOOKS and linked without
+ * link.T's export filter. They let an integration test read through the
+ * CD-ROM device the product's own disk control swapped; they do not change
+ * the swap path or any emulation state.
+ */
+int
+opera_test_read_cd_sector(uint32_t lba_, void *buf_, uint32_t capacity_, uint32_t *len_)
+{
+  cdrom_device_t *cd = opera_cdrom_device_get();
+  uint32_t lba150;
+  uint32_t n;
+  unsigned i;
+
+  if((cd == NULL) || (buf_ == NULL) || (len_ == NULL))
+    return -2;
+  *len_ = 0;
+
+  lba150 = lba_ + 150;
+  opera_cdrom_send_cmd(cd,CDROM_CMD_READ_DATA);
+  opera_cdrom_send_cmd(cd,(uint8_t)(lba150 / 4500));
+  opera_cdrom_send_cmd(cd,(uint8_t)((lba150 / 75) % 60));
+  opera_cdrom_send_cmd(cd,(uint8_t)(lba150 % 75));
+  opera_cdrom_send_cmd(cd,0);
+  opera_cdrom_send_cmd(cd,0);
+  opera_cdrom_send_cmd(cd,1);
+
+  for(i = 0; i < 200000 && cd->data_len == 0; i++)
+    {
+      opera_clock_push_cycles(1000);
+      opera_cdrom_update_fiq(cd);
+    }
+
+  if(cd->data_len == 0)
+    return -1;
+
+  n = (cd->data_len < cd->read_sector_size) ? cd->data_len : cd->read_sector_size;
+  if(n > capacity_)
+    {
+      while(cd->data_len)
+        opera_cdrom_fifo_get_data(cd);
+      return -3;
+    }
+  memcpy(buf_,cd->data,n);
+  *len_ = n;
+  while(cd->data_len)
+    opera_cdrom_fifo_get_data(cd);
+  return 0;
+}
+
+int
+opera_test_get_cd_toc(uint8_t *first_, uint8_t *last_, uint32_t *track2_)
+{
+  cdrom_device_t *cd = opera_cdrom_device_get();
+
+  if((cd == NULL) || (first_ == NULL) || (last_ == NULL) || (track2_ == NULL))
+    return -1;
+
+  *first_ = cd->disc.track_first;
+  *last_  = cd->disc.track_last;
+  *track2_ = ((uint32_t)cd->disc.disc_toc[2].minutes << 16)
+           | ((uint32_t)cd->disc.disc_toc[2].seconds << 8)
+           |  (uint32_t)cd->disc.disc_toc[2].frames;
+  return 0;
+}
+#endif
