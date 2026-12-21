@@ -18,6 +18,7 @@
 #include "libopera/opera_arm.h"
 #include "libopera/opera_bios.h"
 #include "libopera/opera_cdrom.h"
+#include "libopera/opera_xbus_cdrom_plugin.h"
 #include "libopera/opera_clock.h"
 #include "libopera/opera_core.h"
 #include "libopera/opera_log.h"
@@ -460,6 +461,45 @@ cdimage_ode_launch(const char *path_)
 
   retro_log_printf_cb(RETRO_LOG_INFO,
                       "[Opera]: ODE launched image - %s\n",
+                      path_);
+  return 0;
+}
+
+/*
+ * Stateful media swap: replace the backing CD image WITHOUT resetting the
+ * core. CPU/RAM/VRAM/NVRAM and other emulation state are preserved; only
+ * CD-ROM media state (TOC, sector position, FIFO, caches) is refreshed.
+ * Returns 0 on success, -1 on failure (current media/state preserved).
+ */
+static
+int
+media_swap_stateful(const char *path_)
+{
+  cdimage_t next;
+  int rv;
+
+  if(path_ == NULL)
+    return -1;
+
+  memset(&next,0,sizeof(next));
+  rv = retro_cdimage_open(path_,&next);
+  if(rv == -1)
+    {
+      retro_log_printf_cb(RETRO_LOG_ERROR,
+                          "[Opera]: stateful swap failed opening image - %s\n",
+                          path_);
+      return -1;
+    }
+
+  /* Drop the old backing image only after the new one opened successfully. */
+  retro_cdimage_close(&CDIMAGE);
+  CDIMAGE = next;
+  cdimage_set_sector(0);
+
+  opera_cdrom_media_load(opera_cdrom_device_get());
+
+  retro_log_printf_cb(RETRO_LOG_INFO,
+                      "[Opera]: stateful swapped image - %s\n",
                       path_);
   return 0;
 }
