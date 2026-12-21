@@ -491,10 +491,17 @@ media_swap_stateful(const char *path_)
       return -1;
     }
 
+  /* Preserve outgoing disc NVRAM, mirroring cdimage_ode_launch. */
+  opera_lr_nvram_save(game_info_path_get(),
+                      g_OPTS.nvram_shared,
+                      g_OPTS.nvram_version);
+
   /* Drop the old backing image only after the new one opened successfully. */
   retro_cdimage_close(&CDIMAGE);
   CDIMAGE = next;
   cdimage_set_sector(0);
+
+  game_info_path_save_path(path_);
 
   opera_cdrom_media_load(opera_cdrom_device_get());
 
