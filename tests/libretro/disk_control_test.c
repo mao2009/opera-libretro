@@ -766,7 +766,7 @@ int main(int argc, char **argv)
    g_save_dir   = save_dir;
 
    if (!core_open(&core, argv[1]))
-      return 1;
+      return 3;
 
    core.set_environment(env_cb);
    core.set_video_refresh(video_cb);
@@ -777,8 +777,18 @@ int main(int argc, char **argv)
    core.init();
 
    /* ---- one disc, then a second appended ---- */
-   check(load(&core, argv[2]), "load disc 1 (CUE/BIN)");
-   check(g_disk != NULL, "core registered the extended disk interface");
+   {
+      int loaded = load(&core, argv[2]);
+      check(loaded, "load disc 1 (CUE/BIN)");
+      check(g_disk != NULL, "core registered the extended disk interface");
+      if (!loaded || g_disk == NULL)
+      {
+         printf("FATAL[3]: the core did not load disc 1\n");
+         core.deinit();
+         dlclose(core.handle);
+         return 3;
+      }
+   }
    check(g_disk->get_num_images() == 1, "one image after load");
    check(path_is(0, argv[2]), "image 0 is disc 1");
    check(g_disk->get_image_index() == 0, "index starts at 0");

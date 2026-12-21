@@ -32,7 +32,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$WORK/src" "$WORK/system" "$WORK/logs"
+mkdir -p "$WORK/src" "$WORK/logs"
 tar --exclude=.git --exclude='*.o' --exclude='*.so' --exclude='*.dll' \
     --exclude='.build-config' --exclude=libs --exclude=obj \
     -cf - . | tar -xf - -C "$WORK/src"
@@ -78,8 +78,8 @@ run_raw() {
    _log=$2
    _saves=$3
    shift 3
-   mkdir -p "$_saves/home" "$_saves/xdg_config" "$_saves/xdg_data" "$_saves/xdg_cache"
-   OPERA_TEST_SYSTEM_DIR="$WORK/system" OPERA_TEST_SAVE_DIR="$_saves" \
+   mkdir -p "$_saves/home" "$_saves/xdg_config" "$_saves/xdg_data" "$_saves/xdg_cache" "$_saves/system"
+   OPERA_TEST_SYSTEM_DIR="$_saves/system" OPERA_TEST_SAVE_DIR="$_saves" \
    HOME="$_saves/home" XDG_CONFIG_HOME="$_saves/xdg_config" \
    XDG_DATA_HOME="$_saves/xdg_data" XDG_CACHE_HOME="$_saves/xdg_cache" \
    ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
@@ -200,6 +200,19 @@ if is_target_failure "$WORK/logs/neg_wrong.log" "$TARGET_ID"; then
    fail "an unrelated failure was classified as the fault"
 fi
 
+run_raw "$CORE" "$WORK/logs/neg_fixture.log" "$WORK/saves_neg3" \
+   "$WORK/disc1.cue" "$WORK/disc1.bin" \
+   "$WORK/disc2.cue" "$WORK/disc2.bin" \
+   "$WORK/disc3.cue" "$WORK/no-such.bin" \
+   "$WORK/missing.cue" "$WORK/corrupt.cue" "$@"
+NEG_RC=$?
+[ "$NEG_RC" -eq 3 ] || fail "a missing fixture exited $NEG_RC, want 3"
+grep -q '^FATAL\[3\]' "$WORK/logs/neg_fixture.log" \
+   || fail "a missing fixture did not report an environment failure"
+if is_target_failure "$WORK/logs/neg_fixture.log" "$TARGET_ID"; then
+   fail "a missing fixture was classified as the fault"
+fi
+
 standard_run "/no/such/core.so" "$WORK/logs/neg_core.log" "$WORK/saves_neg2" "$@" \
    >/dev/null 2>&1
 NEG_RC=$?
@@ -221,6 +234,7 @@ NEG_RC=$?
 NEG_RC=$?
 [ "$NEG_RC" -eq 2 ] || fail "one CHD argument exited $NEG_RC, want 2"
 
+command -v timeout >/dev/null 2>&1 || fail "timeout is missing"
 timeout -s KILL 0.05 "$WORK/product_swap_test" "$CORE" \
    "$WORK/disc1.cue" "$WORK/disc1.bin" \
    "$WORK/disc2.cue" "$WORK/disc2.bin" \

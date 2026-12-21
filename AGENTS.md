@@ -71,6 +71,11 @@ native binaries under ASan and UBSan, so they run on a Linux host only.
   READ_DATA, swaps between CUE/BIN and CHD media with different data and
   TOC, and compares what the drive returns with the image on disc. Needs
   `python3`; CHD checks run when `chdman` is on PATH.
+- `sh tests/product_swap/run` - builds a copy of the tree as a test core,
+  swaps through the real Disk Control callbacks, reads sectors through
+  the emulated drive and compares them with the discs read directly. It
+  also injects a fault and requires exactly that assertion to fail. Needs
+  `python3`, `tar`, `timeout` and `nproc`; CHD checks need `chdman`.
 
 ## Builds
 
