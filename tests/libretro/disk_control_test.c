@@ -473,15 +473,23 @@ int main(int argc, char **argv)
    check(g_disk->set_eject_state(true), "eject again");
    check(g_disk->set_eject_state(false), "insert the same disc");
    check(log_count("stateful swapped image") == 1, "same disc not swapped twice");
+   /* The shortcut skips only the reopen: the drive ejected above must
+    * still get its media back, which a read after it shows. */
+   log_clear();
+   run_frames(&core, 60);
+   check(log_count("disc_blocks=2400") > 0,
+         "same-index insert keeps the media readable");
 
    /* ---- and back to disc 1 ---- */
+   log_clear();
    check(g_disk->set_eject_state(true), "eject for disc 1");
    check(g_disk->set_image_index(0), "select image 0");
    check(g_disk->set_eject_state(false), "insert disc 1");
-   check(log_count("stateful swapped image") == 2, "a second swap happened");
+   check(log_count("stateful swapped image") == 1, "a second swap happened");
    check(log_count("disc1.cue") >= 1, "the swap opened disc 1");
 
    /* ---- a bad image fails, leaves the tray open, media still usable ---- */
+   log_clear();
    check(g_disk->add_image_index(), "append a bad image slot");
    info.path = argv[6];
    check(g_disk->replace_image_index(2, &info), "fill slot 2 with a bad path");
@@ -492,7 +500,7 @@ int main(int argc, char **argv)
    check(log_count("stateful swap failed") == 1, "the failure was logged");
    check(g_disk->set_image_index(1), "select disc 2 again");
    check(g_disk->set_eject_state(false), "insert disc 2 after the failure");
-   check(log_count("stateful swapped image") == 3, "the swap works after failure");
+   check(log_count("stateful swapped image") == 1, "the swap works after failure");
 
    core.unload_game();
 
@@ -519,10 +527,11 @@ int main(int argc, char **argv)
    check(load(&core, argv[2]), "busy: load disc 1");
    run_frames(&core, 60);
    check(append_and_select(argv[3]), "busy: append disc 2");
+   log_clear();
    check(g_disk->set_eject_state(true), "busy: eject");
    check(g_disk->set_eject_state(false), "busy: insert");
    run_frames(&core, 30);
-   check(log_count("stateful swapped image") >= 1, "busy: the swap happened");
+   check(log_count("stateful swapped image") == 1, "busy: the swap happened");
    check(g_disk->set_eject_state(true), "busy: eject again");
    check(g_disk->set_image_index(0), "busy: back to disc 1");
    check(g_disk->set_eject_state(false), "busy: insert disc 1");
@@ -614,10 +623,10 @@ int main(int argc, char **argv)
 
    /* ---- M3U playlists ---- */
    {
-      char m3u[4096];
-      char tmp[4096];
-      char spaced[4096];
-      char japanese[4096];
+      char m3u[4200];
+      char tmp[2 * 4096 + 4];
+      char spaced[4200];
+      char japanese[4200];
 
       snprintf(m3u, sizeof(m3u), "%s/relative.m3u", save_dir);
       write_text(m3u, "disc1.cue\ndisc2.cue\n");
@@ -687,17 +696,6 @@ int main(int argc, char **argv)
          core.unload_game();
       }
    }
-
-   /* ---- eject/insert the same index keeps the media in the drive ---- */
-   check(load(&core, argv[2]), "same-index: load disc 1");
-   run_frames(&core, 60);
-   check(g_disk->set_eject_state(true), "same-index: eject");
-   check(g_disk->set_eject_state(false), "same-index: insert the same disc");
-   log_clear();
-   run_frames(&core, 60);
-   check(log_count("disc_blocks=2400") > 0,
-         "same-index: the drive reads the disc again");
-   core.unload_game();
 
    /* ---- a slot added after a reload has no stale path ---- */
    check(load(&core, argv[2]), "empty slot: load disc 1");

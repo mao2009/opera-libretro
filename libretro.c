@@ -474,6 +474,9 @@ cdimage_ode_launch(const char *path_)
   CDIMAGE = next;
   cdimage_set_sector(0);
   game_info_path_save_path(path_);
+  /* The drive now holds an image the disc list does not name: a later
+   * insert at the old index must reopen instead of restoring it. */
+  g_DISK_HAVE_SWAPPED = false;
 
   retro_log_printf_cb(RETRO_LOG_INFO,
                       "[Opera]: ODE launched image - %s\n",
@@ -637,25 +640,6 @@ disk_add_image_index(void)
 
 static
 bool
-disk_set_initial_image(unsigned index_, const char *label_)
-{
-  if(index_ >= g_DISK_COUNT)
-    return false;
-  g_DISK_INDEX = index_;
-  if(label_ != NULL)
-    {
-      strncpy(g_DISK_LABELS[index_], label_, sizeof(g_DISK_LABELS[index_]) - 1);
-      g_DISK_LABELS[index_][sizeof(g_DISK_LABELS[index_]) - 1] = 0;
-    }
-  else
-    {
-      g_DISK_LABELS[index_][0] = 0;
-    }
-  return true;
-}
-
-static
-bool
 disk_get_image_path(unsigned index_, char *path_, size_t len_)
 {
   if(index_ >= g_DISK_COUNT || path_ == NULL || len_ == 0
@@ -784,15 +768,20 @@ content_m3u_load(const char *m3u_path_)
 
   /* Say so when the list was cut at DISK_MAX: a silently dropped disc
    * looks like a playlist that only lists a few. */
-  if((count == DISK_MAX) && (filestream_gets(f, line, sizeof(line)) != NULL))
+  if(count == DISK_MAX)
     {
-      char *p = line;
-      while(isspace((unsigned char)*p) != 0)
-        p++;
-      if((*p != 0) && (*p != '#'))
-        retro_log_printf_cb(RETRO_LOG_WARN,
-                            "[Opera]: playlist has more than %d images, the rest is ignored\n",
-                            DISK_MAX);
+      while(filestream_gets(f, line, sizeof(line)) != NULL)
+        {
+          char *p = line;
+          while(isspace((unsigned char)*p) != 0)
+            p++;
+          if((*p == 0) || (*p == '#'))
+            continue;
+          retro_log_printf_cb(RETRO_LOG_WARN,
+                              "[Opera]: playlist has more than %d images, the rest is ignored\n",
+                              DISK_MAX);
+          break;
+        }
     }
 
   filestream_close(f);
@@ -863,11 +852,11 @@ retro_load_game(const struct retro_game_info *info_)
       g_DISK_PATHS[0][PATH_MAX_LENGTH - 1] = 0;
     }
 
-  game_info_path_save_path(content_path);
-
   rv = open_cdimage_path(content_path);
   if(rv == -1)
     return false;
+
+  game_info_path_save_path(content_path);
 
   ode_root_set_for_path(content_path);
 
@@ -879,7 +868,11 @@ retro_load_game(const struct retro_game_info *info_)
   diskcb.get_num_images = disk_get_num_images;
   diskcb.replace_image_index = disk_replace_image_index;
   diskcb.add_image_index = disk_add_image_index;
-  diskcb.set_initial_image = disk_set_initial_image;
+  /* set_initial_image is left NULL: RetroArch asks for it before the
+   * content load, but this core registers the interface during
+   * retro_load_game, and libretro.h warns it may not be called then.
+   * Advertising it would make the last-used-disc restore silently do
+   * nothing. Registering the interface earlier is a follow-up. */
   diskcb.get_image_path = disk_get_image_path;
   diskcb.get_image_label = disk_get_image_label;
 
@@ -896,7 +889,12 @@ retro_load_game(const struct retro_game_info *info_)
 
   rv = set_pixel_format();
   if(rv < 0)
-    return false;
+    {
+      content_runtime_reset();
+      retro_cdimage_close(&CDIMAGE);
+      game_info_path_free();
+      return false;
+    }
 
   opera_lr_nvram_load(game_info_path_get(),
                       g_OPTS.nvram_shared,
