@@ -564,6 +564,15 @@ static void initial_test(struct core *core, const char *d1, const char *d2)
    check(load(core, m3u), "initial: the playlist loads with an out-of-range record");
    check(g_disk->get_image_index() == 0, "initial: out of range falls back to disc 1");
    core->unload_game();
+
+   /* A failed load must not carry its initial-image record to the next. */
+   check(g_disk->set_initial_image(1, d2),
+         "initial: pending before a failed load");
+   check(!load(core, "/no-such-dir/game.cue"), "initial: the load fails");
+   check(load(core, m3u), "initial: the next playlist loads");
+   check(g_disk->get_image_index() == 0,
+         "initial: the failed load's record is gone");
+   core->unload_game();
 }
 
 static void path_buffer_test(struct core *core, const char *d1)
