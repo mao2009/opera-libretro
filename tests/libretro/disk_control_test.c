@@ -103,6 +103,10 @@ static bool env_cb(unsigned cmd, void *data)
          *(unsigned *)data = 1;
          return true;
       case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE:
+         /* For the lifecycle test: a frontend that refuses the interface
+          * leaves retro_load_game succeeding with no g_disk. */
+         if (getenv("OPERA_TEST_REFUSE_DISK_INTERFACE") != NULL)
+            return false;
          /* The core hands over a stack copy that dies with
           * retro_load_game(): keep our own. */
          g_disk_cb = *(const struct retro_disk_control_ext_callback *)data;
@@ -257,13 +261,20 @@ static int core_open(struct core *core, const char *path)
    core->get_memory_size = (size_t (*)(unsigned))
       dlsym(core->handle, "retro_get_memory_size");
 
-   return core->set_environment && core->set_video_refresh
-      && core->set_audio_sample && core->set_audio_sample_batch
-      && core->set_input_poll && core->set_input_state
-      && core->init && core->deinit && core->run
-      && core->load_game && core->unload_game
-      && core->serialize_size && core->serialize && core->unserialize
-      && core->get_memory_data && core->get_memory_size;
+   if (!(core->set_environment && core->set_video_refresh
+         && core->set_audio_sample && core->set_audio_sample_batch
+         && core->set_input_poll && core->set_input_state
+         && core->init && core->deinit && core->run
+         && core->load_game && core->unload_game
+         && core->serialize_size && core->serialize && core->unserialize
+         && core->get_memory_data && core->get_memory_size))
+   {
+      printf("FAIL: %s lacks a libretro entry point\n", path);
+      dlclose(core->handle);
+      core->handle = NULL;
+      return 0;
+   }
+   return 1;
 }
 
 static int load(struct core *core, const char *path)
@@ -781,9 +792,19 @@ int main(int argc, char **argv)
       int loaded = load(&core, argv[2]);
       check(loaded, "load disc 1 (CUE/BIN)");
       check(g_disk != NULL, "core registered the extended disk interface");
-      if (!loaded || g_disk == NULL)
+      if (!loaded)
       {
          printf("FATAL[3]: the core did not load disc 1\n");
+         core.deinit();
+         dlclose(core.handle);
+         return 3;
+      }
+      if (g_disk == NULL)
+      {
+         printf("FATAL[3]: the core registered no disk interface\n");
+         /* The content is loaded: the lifecycle is unload, deinit,
+          * dlclose.  Skipping the unload leaks the core's game state. */
+         core.unload_game();
          core.deinit();
          dlclose(core.handle);
          return 3;

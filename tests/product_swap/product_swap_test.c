@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <libretro.h>
 
@@ -329,6 +330,15 @@ int main(int argc, char **argv)
       fatal(EXIT_ENV, "the disk control interface is incomplete");
 
    read_matches(argv[3], "product: disc 1 reads");
+
+   /* A test-only rendezvous for the kill control: say the run is alive and
+    * where it is, then wait to be killed (bounded, so it cannot hang). */
+   if (getenv("OPERA_TEST_PAUSE_AFTER_FIRST") != NULL)
+   {
+      printf("READY\n");
+      alarm(60);
+      pause();
+   }
 
    /* same disc, ejected and reinserted */
    step(g_disk->set_eject_state(true), "product: eject");

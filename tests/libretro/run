@@ -67,3 +67,24 @@ export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
    "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/disc3.cue" \
    "$WORK/game.iso" "$WORK/missing.cue" "$WORK/corrupt.cue" \
    "$@"
+
+# Lifecycle: the frontend refuses the disk interface.  The content still
+# loads, so the harness has to unload before deinit; a missed unload shows
+# up as a LeakSanitizer report at exit.
+set +e
+OPERA_TEST_REFUSE_DISK_INTERFACE=1 "$WORK/disk_control_test" \
+   "$ROOT/opera_libretro.so" \
+   "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/disc3.cue" \
+   "$WORK/game.iso" "$WORK/missing.cue" "$WORK/corrupt.cue" \
+   "$@" >"$WORK/refused.log" 2>&1
+REFUSED_RC=$?
+set -e
+[ "$REFUSED_RC" -eq 3 ] \
+   || { echo "FAIL: the refused-interface run exited $REFUSED_RC, want 3" >&2; exit 1; }
+grep -q 'FATAL\[3\]' "$WORK/refused.log" \
+   || { echo "FAIL: the refused-interface run gave no FATAL[3]" >&2; exit 1; }
+if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error:' "$WORK/refused.log"; then
+   echo "FAIL: a sanitizer reported in the refused-interface run" >&2
+   exit 1
+fi
+echo "lifecycle: refused disk interface unloads cleanly"

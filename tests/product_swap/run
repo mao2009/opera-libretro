@@ -12,15 +12,19 @@
 # The media latch is then removed from the copy and the test is required to
 # fail in exactly the expected assertion, with exit code 1 and without any
 # sanitizer report.  Negative controls (missing core, missing fixture, bad
-# argc, an unrelated assertion, a kill signal) must not be mistaken for that.
+# argc, an unrelated assertion, a real SIGKILL) must not be mistaken for it.
 #
 # Host only.  CHD cases run when chdman is on PATH and are said to be
 # skipped otherwise.
 set -u
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-cd "$ROOT"
+ROOT=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
+cd "$ROOT" || exit 1
 
 CC=${CC:-cc}
+for _tool in python3 tar; do
+   command -v "$_tool" >/dev/null 2>&1 || { echo "$_tool is required" >&2; exit 1; }
+done
+
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/product_swap_test.XXXXXX") || exit 1
 cleanup()
 {
@@ -32,15 +36,19 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$WORK/src" "$WORK/logs"
+mkdir -p "$WORK/src" "$WORK/logs" || exit 1
 tar --exclude=.git --exclude='*.o' --exclude='*.so' --exclude='*.dll' \
     --exclude='.build-config' --exclude=libs --exclude=obj \
-    -cf - . | tar -xf - -C "$WORK/src"
+    -cf "$WORK/src.tar" . || { echo "tar failed" >&2; exit 1; }
+tar -xf "$WORK/src.tar" -C "$WORK/src" || { echo "untar failed" >&2; exit 1; }
 
-python3 tests/chd/make_fixture.py "$WORK/disc1" 1 1500 900
-python3 tests/chd/make_fixture.py "$WORK/disc2" 2 1200 600
-python3 tests/chd/make_fixture.py "$WORK/disc3" 3 1500 900
-cat > "$WORK/corrupt.cue" <<'EOF'
+python3 tests/chd/make_fixture.py "$WORK/disc1" 1 1500 900 \
+   || { echo "fixture 1 failed" >&2; exit 1; }
+python3 tests/chd/make_fixture.py "$WORK/disc2" 2 1200 600 \
+   || { echo "fixture 2 failed" >&2; exit 1; }
+python3 tests/chd/make_fixture.py "$WORK/disc3" 3 1500 900 \
+   || { echo "fixture 3 failed" >&2; exit 1; }
+cat > "$WORK/corrupt.cue" <<'EOF' || exit 1
 FILE "no-such-file.bin" BINARY
   TRACK 01 MODE1/2352
     INDEX 01 00:00:00
@@ -50,8 +58,10 @@ EOF
 set --
 CHD_ON=0
 if command -v chdman >/dev/null 2>&1; then
-   chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null
-   chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null
+   chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null \
+      || { echo "chdman disc 1 failed" >&2; exit 1; }
+   chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null \
+      || { echo "chdman disc 2 failed" >&2; exit 1; }
    set -- "$WORK/disc1.chd" "$WORK/disc2.chd"
    CHD_ON=1
 else
@@ -62,6 +72,27 @@ CORE="$WORK/src/opera_test_libretro.so"
 FAILED=0
 
 fail() { echo "FAIL: $*" >&2; FAILED=1; }
+
+sanitizer_report() {
+   [ -f "$1" ] || return 0
+   grep -qE 'AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:' "$1"
+}
+
+# A missing or unreadable log is a failure, not a pass.
+no_sanitizer() {
+   [ -f "$1" ] || return 1
+   ! sanitizer_report "$1"
+}
+
+# True only for the failure the injected fault must cause.
+is_target_failure() {
+   _log=$1
+   _id=$2
+   [ -n "$_id" ] || return 1
+   [ -f "$_log" ] || return 1
+   sanitizer_report "$_log" && return 1
+   [ "$(grep -m1 '^FAIL \[' "$_log")" = "FAIL [$_id] product: disc 2 reads" ]
+}
 
 build_core() {
    make -C "$WORK/src" -j"$(nproc)" \
@@ -78,7 +109,9 @@ run_raw() {
    _log=$2
    _saves=$3
    shift 3
-   mkdir -p "$_saves/home" "$_saves/xdg_config" "$_saves/xdg_data" "$_saves/xdg_cache" "$_saves/system"
+   mkdir -p "$_saves/home" "$_saves/xdg_config" "$_saves/xdg_data" \
+      "$_saves/xdg_cache" "$_saves/system" \
+      || { echo "cannot create $_saves" >&2; exit 1; }
    OPERA_TEST_SYSTEM_DIR="$_saves/system" OPERA_TEST_SAVE_DIR="$_saves" \
    HOME="$_saves/home" XDG_CONFIG_HOME="$_saves/xdg_config" \
    XDG_DATA_HOME="$_saves/xdg_data" XDG_CACHE_HOME="$_saves/xdg_cache" \
@@ -100,17 +133,6 @@ standard_run() {
       "$WORK/missing.cue" "$WORK/corrupt.cue" "$@"
 }
 
-sanitizer_report() { grep -qE 'AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:' "$1"; }
-
-# True only for the failure the injected fault must cause.
-is_target_failure() {
-   _log=$1
-   _id=$2
-   [ -n "$_id" ] || return 1
-   sanitizer_report "$_log" && return 1
-   [ "$(grep -m1 '^FAIL \[' "$_log")" = "FAIL [$_id] product: disc 2 reads" ]
-}
-
 build_core
 
 "$CC" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -118,12 +140,14 @@ build_core
    -o "$WORK/product_swap_test" tests/product_swap/product_swap_test.c \
    -ldl -lm -lpthread || { echo "the test harness did not build" >&2; exit 1; }
 
+# ---- good core ----
 if standard_run "$CORE" "$WORK/logs/good.log" "$WORK/saves_good" "$@"; then
    GOOD_RC=0
 else
    GOOD_RC=$?
 fi
 [ "$GOOD_RC" -eq 0 ] || fail "the good core exited $GOOD_RC"
+no_sanitizer "$WORK/logs/good.log" || fail "a sanitizer reported in the good run"
 grep -q '^FAIL' "$WORK/logs/good.log" && fail "the good core had a failed check"
 grep -q '^PASS (' "$WORK/logs/good.log" || fail "the good core had no PASS summary"
 TARGET_ID=$(sed -n 's/^ok \[\([0-9][0-9]*\)\] product: disc 2 reads$/\1/p' \
@@ -134,15 +158,28 @@ if [ "$CHD_ON" -eq 1 ]; then
       || fail "chdman is present but the CHD cases did not run"
 fi
 
+# ---- built-in Opera Boot, no external BIOS ----
+grep -q 'loaded built-in BIOS ROM' "$WORK/logs/good.log" \
+   || fail "the built-in Opera Boot was not used"
+if grep -qiE 'panafz|kanji|bios.*\.bin' "$WORK/logs/good.log"; then
+   fail "an external BIOS file was referenced"
+fi
+[ -z "$(find "$WORK/saves_good/system" -type f 2>/dev/null)" ] \
+   || fail "a file appeared in the isolated system directory"
+
 # ---- the fixed path is isolated between parallel runs ----
-mkdir -p "$WORK/saves_par_a" "$WORK/saves_par_b"
-echo marker > "$WORK/saves_par_a/marker"
+mkdir -p "$WORK/saves_par_a" "$WORK/saves_par_b" || exit 1
+echo marker > "$WORK/saves_par_a/marker" || exit 1
 standard_run "$CORE" "$WORK/logs/par_a.log" "$WORK/saves_par_a" "$@" &
 PAR_A=$!
 standard_run "$CORE" "$WORK/logs/par_b.log" "$WORK/saves_par_b" "$@" &
 PAR_B=$!
 wait "$PAR_A" || fail "parallel run A failed"
 wait "$PAR_B" || fail "parallel run B failed"
+no_sanitizer "$WORK/logs/par_a.log" || fail "a sanitizer reported in parallel run A"
+no_sanitizer "$WORK/logs/par_b.log" || fail "a sanitizer reported in parallel run B"
+grep -q '^PASS (' "$WORK/logs/par_a.log" || fail "parallel run A had no PASS summary"
+grep -q '^PASS (' "$WORK/logs/par_b.log" || fail "parallel run B had no PASS summary"
 [ "$(cat "$WORK/saves_par_a/marker" 2>/dev/null)" = marker ] \
    || fail "parallel run B touched run A's save directory"
 [ ! -e "$WORK/saves_par_b/marker" ] \
@@ -153,7 +190,7 @@ find "$WORK/saves_par_b" -name '*.srm' | grep -q . \
    || fail "parallel run B wrote no NVRAM"
 
 # ---- fault injection ----
-python3 - "$WORK/src/libretro.c" <<'EOF'
+python3 - "$WORK/src/libretro.c" <<'EOF' || { echo "the fault patch failed" >&2; exit 1; }
 import sys
 p = sys.argv[1]
 s = open(p).read()
@@ -179,7 +216,7 @@ else
    FAULT_RC=$?
 fi
 [ "$FAULT_RC" -eq 1 ] || fail "the fault core exited $FAULT_RC, want an assertion failure (1)"
-sanitizer_report "$WORK/logs/fault.log" && fail "a sanitizer reported during the fault run"
+no_sanitizer "$WORK/logs/fault.log" || fail "a sanitizer reported during the fault run"
 if is_target_failure "$WORK/logs/fault.log" "$TARGET_ID"; then
    echo "fault injection: the test fails at [$TARGET_ID] when the media latch is removed"
 else
@@ -234,20 +271,71 @@ NEG_RC=$?
 NEG_RC=$?
 [ "$NEG_RC" -eq 2 ] || fail "one CHD argument exited $NEG_RC, want 2"
 
-command -v timeout >/dev/null 2>&1 || fail "timeout is missing"
-timeout -s KILL 0.05 "$WORK/product_swap_test" "$CORE" \
+# A command that does not exist, and one that is not executable.
+"$WORK/no-such-program" >"$WORK/logs/neg_missing.log" 2>&1
+NEG_RC=$?
+[ "$NEG_RC" -eq 127 ] || fail "a missing program exited $NEG_RC, want 127"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/noexec.sh" || exit 1
+chmod 644 "$WORK/noexec.sh"
+"$WORK/noexec.sh" >"$WORK/logs/neg_noexec.log" 2>&1
+NEG_RC=$?
+[ "$NEG_RC" -eq 126 ] || fail "a non-executable file exited $NEG_RC, want 126"
+if command -v timeout >/dev/null 2>&1; then
+   timeout --no-such-option true >"$WORK/logs/neg_timeout.log" 2>&1
+   NEG_RC=$?
+   [ "$NEG_RC" -eq 125 ] || fail "a broken timeout exited $NEG_RC, want 125"
+fi
+
+# ---- real SIGKILL of a running test ----
+# The full environment is set, the run has to reach its first check, and
+# only then is it killed; the exit status must be exactly 128+9.
+mkdir -p "$WORK/saves_kill/home" "$WORK/saves_kill/xdg_config" \
+   "$WORK/saves_kill/xdg_data" "$WORK/saves_kill/xdg_cache" \
+   "$WORK/saves_kill/system" || exit 1
+OPERA_TEST_SYSTEM_DIR="$WORK/saves_kill/system" OPERA_TEST_SAVE_DIR="$WORK/saves_kill" \
+HOME="$WORK/saves_kill/home" XDG_CONFIG_HOME="$WORK/saves_kill/xdg_config" \
+XDG_DATA_HOME="$WORK/saves_kill/xdg_data" XDG_CACHE_HOME="$WORK/saves_kill/xdg_cache" \
+OPERA_TEST_PAUSE_AFTER_FIRST=1 \
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+"$WORK/product_swap_test" "$CORE" \
    "$WORK/disc1.cue" "$WORK/disc1.bin" \
    "$WORK/disc2.cue" "$WORK/disc2.bin" \
    "$WORK/disc3.cue" "$WORK/disc3.bin" \
-   "$WORK/missing.cue" "$WORK/corrupt.cue" \
-   >"$WORK/logs/neg_signal.log" 2>&1
-NEG_RC=$?
-[ "$NEG_RC" -ne 0 ] && [ "$NEG_RC" -ne 1 ] \
-   || fail "a killed run was not distinguished (exit $NEG_RC)"
-if is_target_failure "$WORK/logs/neg_signal.log" "$TARGET_ID"; then
+   "$WORK/missing.cue" "$WORK/corrupt.cue" "$@" \
+   >"$WORK/logs/kill.log" 2>&1 &
+KILL_PID=$!
+KILL_READY=0
+KILL_TRIES=0
+while [ "$KILL_TRIES" -lt 300 ]; do
+   if grep -q '^READY$' "$WORK/logs/kill.log" 2>/dev/null; then
+      KILL_READY=1
+      break
+   fi
+   kill -0 "$KILL_PID" 2>/dev/null || break
+   sleep 0.1
+   KILL_TRIES=$((KILL_TRIES + 1))
+done
+if [ "$KILL_READY" -eq 1 ] && kill -0 "$KILL_PID" 2>/dev/null; then
+   kill -KILL "$KILL_PID" 2>/dev/null
+else
+   fail "the kill target did not reach its first check"
+   kill -KILL "$KILL_PID" 2>/dev/null
+fi
+wait "$KILL_PID" 2>/dev/null
+KILL_RC=$?
+[ "$KILL_RC" -eq 137 ] || fail "the killed run exited $KILL_RC, want 137 (SIGKILL)"
+kill -0 "$KILL_PID" 2>/dev/null && fail "the killed process is still alive"
+if is_target_failure "$WORK/logs/kill.log" "$TARGET_ID"; then
    fail "a killed run was classified as the fault"
 fi
 
+# The sanitizer check itself has to reject a report.
+printf 'PASS (1 passed, 0 failed)\nAddressSanitizer: heap-buffer-overflow\n' \
+   > "$WORK/logs/synth_sanitizer.log"
+if no_sanitizer "$WORK/logs/synth_sanitizer.log"; then
+   fail "a synthetic sanitizer report was accepted"
+fi
 printf 'ok [001] something\nAddressSanitizer: heap-buffer-overflow\nFAIL [%s] product: disc 2 reads\n' \
    "$TARGET_ID" > "$WORK/logs/neg_sanitizer.log"
 if is_target_failure "$WORK/logs/neg_sanitizer.log" "$TARGET_ID"; then
