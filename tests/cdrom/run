@@ -1,0 +1,72 @@
+#!/bin/sh
+# CD-ROM media swap test.
+#
+#   sh tests/cdrom/run
+#
+# Builds tests/cdrom/cdrom_media_test.c against the core's libopera and
+# libretro-common under AddressSanitizer + UBSan, then drives the emulated
+# 3DO CD-ROM device: a data sector is read through READ_DATA, swapped to a
+# second disc (different salt and track layout), read again and compared
+# against the image itself, swapped back, and the same is done across
+# CUE/BIN and CHD.  A drive that kept stale media, TOC or read-ahead data
+# after a swap returns the other disc's bytes and fails.
+#
+# Host only.  CHD checks run when chdman is on PATH; otherwise they are
+# skipped and said to be.
+set -e
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+
+CC=${CC:-cc}
+DEFS=$(make -n -B retro_cdimage.o | grep -o -- '-D[A-Za-z0-9_]*\(="[A-Za-z_]*"\)\{0,1\}' \
+       | grep -v GIT_VERSION | sort -u | tr '\n' ' ')
+OPERA=$(sed -n 's#^[[:space:]]*$(OPERA_DIR)/\([A-Za-z0-9_]*\.c\).*#libopera/\1#p' Makefile.common)
+[ -n "$OPERA" ] || { echo "no libopera sources in Makefile.common" >&2; exit 1; }
+
+L=libretro-common
+WORK=${TMPDIR:-/tmp}/cdrom_media_test.$$
+mkdir -p "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+
+SRC="tests/cdrom/cdrom_media_test.c $OPERA
+     retro_cdimage.c cuefile.c opera_lr_callbacks.c
+     $L/formats/chd/rchd.c $L/encodings/encoding_huffman.c
+     $L/encodings/encoding_rzstd.c $L/encodings/encoding_deflate.c
+     $L/encodings/encoding_xxh64.c $L/vfs/vfs_prefetch.c
+     $L/encodings/encoding_crc32.c $L/formats/7z/r7z_lzma.c
+     $L/formats/flac/rflac.c $L/streams/chd_stream.c
+     $L/streams/file_stream.c $L/streams/memory_stream.c
+     $L/streams/interface_stream.c $L/encodings/encoding_utf.c
+     $L/features/features_cpu.c $L/vfs/vfs_implementation.c
+     $L/vfs/vfs_implementation_cdrom.c $L/cdrom/cdrom.c
+     $L/compat/compat_strcasestr.c $L/compat/compat_posix_string.c
+     $L/compat/compat_strl.c $L/compat/compat_snprintf.c
+     $L/compat/fopen_utf8.c $L/string/stdstring.c $L/string/rstrtod.c
+     $L/file/file_path.c $L/file/file_path_io.c $L/file/retro_dirent.c
+     $L/lists/dir_list.c $L/lists/string_list.c $L/memmap/memalign.c
+     $L/time/rtime.c $L/rthreads/rthreads.c $L/rthreads/retro_eventcount.c"
+
+# eval, so the quoted INLINE="inline" in DEFS reaches the compiler as the
+# Makefile passes it; SRC is flattened first, since a newline inside eval
+# would end the command.
+SRC=$(echo $SRC)
+eval "$CC -O1 -g $DEFS -fsanitize=address,undefined \
+   -fno-sanitize-recover=undefined -I. -I$L/include -Ilibopera \
+   -o \"$WORK/cdrom_media_test\" $SRC -lm -lpthread"
+
+# Different salt and layout per disc, so the bytes and the TOC differ.
+python3 tests/chd/make_fixture.py "$WORK/disc1" 1 1500 900
+python3 tests/chd/make_fixture.py "$WORK/disc2" 2 1200 600
+
+CHD_ARGS=
+if command -v chdman >/dev/null; then
+   chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null
+   chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null
+   CHD_ARGS="$WORK/disc1.chd $WORK/disc2.chd"
+else
+   echo "chdman not found: CHD checks are skipped" >&2
+fi
+
+export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
+# shellcheck disable=SC2086
+"$WORK/cdrom_media_test" "$WORK/disc1.cue" "$WORK/disc2.cue" $CHD_ARGS

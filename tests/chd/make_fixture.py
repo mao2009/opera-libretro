@@ -7,7 +7,10 @@
                        rather than falling back to uncompressed ones
   Track 2  AUDIO       16-bit stereo, a sweeping triangle with noise
 
-Usage: make_fixture.py out_basename
+Usage: make_fixture.py out_basename [salt] [data_frames] [audio_frames]
+
+salt and the frame counts let a test make discs that differ from each
+other; the defaults keep the original image.
 """
 import os
 import struct
@@ -50,10 +53,10 @@ def data_sector(lba, rng, salt):
     return bytes(out)
 
 
-def audio_frames(rng):
+def audio_frames(rng, count=AUDIO_FRAMES):
     out = bytearray()
     phase = 0
-    for _ in range(AUDIO_FRAMES):
+    for _ in range(count):
         for _ in range(588):
             phase = (phase + 37) & 0xffff
             tri = phase if phase < 0x8000 else 0xffff - phase
@@ -68,13 +71,16 @@ def main():
         sys.stderr.write(__doc__)
         return 2
     base = sys.argv[1]
+    salt = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+    data_frames = int(sys.argv[3]) if len(sys.argv) > 3 else DATA_FRAMES
+    audio_frames_n = int(sys.argv[4]) if len(sys.argv) > 4 else AUDIO_FRAMES
 
-    rng = Lcg(0x5eed)
+    rng = Lcg(0x5eed ^ (salt * 0x9e3779b9))
     data = bytearray()
-    for lba in range(DATA_FRAMES):
-        data += data_sector(lba, rng, 0)
+    for lba in range(data_frames):
+        data += data_sector(lba, rng, salt)
 
-    pcm = audio_frames(Lcg(0xa0d10))
+    pcm = audio_frames(Lcg(0xa0d10 ^ salt), audio_frames_n)
 
     name = os.path.basename(base)
     with open(base + '.bin', 'wb') as f:
@@ -86,8 +92,8 @@ def main():
         f.write('    INDEX 01 00:00:00\n')
         f.write('  TRACK 02 AUDIO\n')
         f.write('    INDEX 01 %02d:%02d:%02d\n'
-                % (DATA_FRAMES // 4500, (DATA_FRAMES // 75) % 60,
-                   DATA_FRAMES % 75))
+                % (data_frames // 4500, (data_frames // 75) % 60,
+                   data_frames % 75))
     return 0
 
 

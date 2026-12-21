@@ -62,3 +62,12 @@ native binaries under ASan and UBSan, so they run on a Linux host only.
   under ASan and UBSan: with ACW or ACCW alone, source pixels that face
   the disabled way draw nothing, and a cel that faces away everywhere is
   culled whole.
+- `sh tests/libretro/run` - loads `opera_libretro.so` the way a frontend
+  does, drives the extended disk control interface (image list, tray
+  state, swaps, removal, M3U, save-state and NVRAM preservation), and
+  checks that CPU, RAM and NVRAM survive a swap. Needs `python3`; CHD
+  checks run when `chdman` is on PATH.
+- `sh tests/cdrom/run` - drives the emulated 3DO CD-ROM device through
+  READ_DATA, swaps between CUE/BIN and CHD media with different data and
+  TOC, and compares what the drive returns with the image on disc. Needs
+  `python3`; CHD checks run when `chdman` is on PATH.

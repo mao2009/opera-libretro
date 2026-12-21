@@ -17,12 +17,15 @@
  * itself is built with AddressSanitizer + UBSan by tests/libretro/run.
  */
 #include <dlfcn.h>
+#include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <libretro.h>
+
+#define DISK_MAX 16
 
 static struct retro_disk_control_ext_callback g_disk_cb;
 static const struct retro_disk_control_ext_callback *g_disk;
@@ -72,6 +75,22 @@ static bool env_cb(unsigned cmd, void *data)
       case RETRO_ENVIRONMENT_GET_LANGUAGE:
          *(unsigned *)data = RETRO_LANGUAGE_ENGLISH;
          return true;
+      case RETRO_ENVIRONMENT_GET_VARIABLE:
+         {
+            /* The NVRAM defaults RetroArch's core options give. */
+            struct retro_variable *var = (struct retro_variable *)data;
+            if (var->key && strcmp(var->key, "opera_nvram_storage") == 0)
+            {
+               var->value = "per game";
+               return true;
+            }
+            if (var->key && strcmp(var->key, "opera_nvram_version") == 0)
+            {
+               var->value = "0";
+               return true;
+            }
+            return false;
+         }
       case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
          *(bool *)data = false;
          return true;
@@ -251,7 +270,6 @@ static int load(struct core *core, const char *path)
 
    memset(&info, 0, sizeof(info));
    info.path = path;
-   g_disk    = NULL;
    return core->load_game(&info) ? 1 : 0;
 }
 
@@ -262,12 +280,16 @@ static void run_frames(struct core *core, unsigned frames)
       core->run();
 }
 
-/* Append image @path as the next disk and select it, with the tray open. */
+/* Append image @path as the next disk and select it.  The API only lets
+ * the image list change while the tray is ejected, so the tray is opened
+ * first and left open: the caller closes it to load the media. */
 static int append_and_select(const char *path)
 {
    struct retro_game_info info;
    unsigned index;
 
+   if (!g_disk->get_eject_state() && !g_disk->set_eject_state(true))
+      return 0;
    if (!g_disk->add_image_index())
       return 0;
    index = g_disk->get_num_images() - 1;
@@ -404,6 +426,230 @@ static void copy_file(const char *src, const char *dst)
    fclose(out);
 }
 
+static void contract_test(struct core *core, const char *d1,
+                          const char *d2, const char *d3)
+{
+   struct retro_game_info info;
+   char path[4096];
+   char label[128];
+   unsigned i;
+
+   check(load(core, d1), "contract: load");
+   memset(&info, 0, sizeof(info));
+   info.path = d2;
+   check(!g_disk->set_image_index(1), "contract: set index refused while closed");
+   check(!g_disk->replace_image_index(0, &info),
+         "contract: replace refused while closed");
+
+   check(g_disk->set_eject_state(true), "contract: eject");
+   check(g_disk->add_image_index(), "contract: add slot 1");
+   check(g_disk->replace_image_index(1, &info), "contract: fill slot 1");
+   check(g_disk->add_image_index(), "contract: add slot 2");
+   info.path = d3;
+   check(g_disk->replace_image_index(2, &info), "contract: fill slot 2");
+   check(g_disk->get_num_images() == 3, "contract: three images");
+   check(g_disk->get_image_label(1, label, sizeof(label)),
+         "contract: slot 1 has a label");
+   check(strstr(label, "disc2") != NULL, "contract: the label is the disc's name");
+
+   check(g_disk->set_image_index(1), "contract: select slot 1");
+   check(g_disk->replace_image_index(1, NULL), "contract: remove slot 1");
+   check(g_disk->get_num_images() == 2, "contract: two images after removal");
+   check(g_disk->get_image_index() == 1, "contract: the index stays in range");
+   check(path_is(1, d3), "contract: old slot 2 shifted to 1");
+   check(!g_disk->get_image_path(2, path, sizeof(path)),
+         "contract: the removed slot is gone");
+
+   check(g_disk->replace_image_index(1, NULL), "contract: remove slot 1 again");
+   check(g_disk->replace_image_index(0, NULL), "contract: remove slot 0");
+   check(g_disk->get_num_images() == 0, "contract: no images left");
+   check(g_disk->get_image_index() >= g_disk->get_num_images(),
+         "contract: no disc is reported");
+   check(g_disk->set_eject_state(false), "contract: close the tray with no disc");
+   check(!g_disk->get_eject_state(), "contract: the tray is closed");
+   check(g_disk->set_eject_state(true), "contract: eject again");
+
+   for (i = 0; i < DISK_MAX; i++)
+      if (!g_disk->add_image_index())
+         break;
+   check(i == DISK_MAX, "contract: slots add up to the limit");
+   check(!g_disk->add_image_index(), "contract: the slot past the limit is refused");
+   core->unload_game();
+}
+
+static void initial_test(struct core *core, const char *d1, const char *d2)
+{
+   char dir[4096];
+   char m3u[4200];
+   char text[2 * 4096 + 4];
+   const char *slash;
+
+   strncpy(dir, d1, sizeof(dir) - 1);
+   dir[sizeof(dir) - 1] = 0;
+   slash = strrchr(dir, '/');
+   if (slash)
+      dir[slash - dir] = 0;
+   else
+      strcpy(dir, ".");
+   snprintf(m3u, sizeof(m3u), "%s/initial.m3u", dir);
+   snprintf(text, sizeof(text), "%s\n%s\n", d1, d2);
+   write_text(m3u, text);
+
+   check(g_disk->set_initial_image(1, d2),
+         "initial: the frontend's choice is accepted");
+   log_clear();
+   check(load(core, m3u), "initial: the playlist loads");
+   check(g_disk->get_image_index() == 1, "initial: disc 2 is selected");
+   check(path_is(1, d2), "initial: the list names disc 2");
+   check(log_count("disc2.bin") >= 1, "initial: disc 2 media was opened");
+   core->unload_game();
+
+   check(g_disk->set_initial_image(1, "/no-such-dir/other.cue"),
+         "initial: a stale record is accepted for validation");
+   check(load(core, m3u), "initial: the playlist loads with a stale record");
+   check(g_disk->get_image_index() == 0, "initial: a mismatch falls back to disc 1");
+   core->unload_game();
+
+   check(g_disk->set_initial_image(5, d2),
+         "initial: an out-of-range record is accepted for validation");
+   check(load(core, m3u), "initial: the playlist loads with an out-of-range record");
+   check(g_disk->get_image_index() == 0, "initial: out of range falls back to disc 1");
+   core->unload_game();
+}
+
+/* Finds a top-level state chunk by name. */
+static int find_chunk(const unsigned char *state, size_t size, const char *name,
+                      const unsigned char **payload, size_t *payload_len)
+{
+   size_t off = 0;
+
+   while (off + 8 <= size)
+   {
+      char id[5];
+      uint32_t len;
+      memcpy(id, state + off, 4);
+      id[4] = 0;
+      memcpy(&len, state + off + 4, 4);
+      if (off + 8 + len > size)
+         return 0;
+      if (strcmp(id, name) == 0)
+      {
+         *payload     = state + off + 8;
+         *payload_len = len;
+         return 1;
+      }
+      off += 8 + len;
+   }
+   return 0;
+}
+
+static int find_file(const char *dir, const char *prefix, const char *suffix,
+                     char *out, size_t out_len)
+{
+   DIR *d = opendir(dir);
+   struct dirent *e;
+
+   if (!d)
+      return 0;
+   while ((e = readdir(d)) != NULL)
+   {
+      size_t n = strlen(e->d_name);
+      if (   strncmp(e->d_name, prefix, strlen(prefix)) == 0
+          && n >= strlen(suffix)
+          && strcmp(e->d_name + n - strlen(suffix), suffix) == 0)
+      {
+         snprintf(out, out_len, "%s/%s", dir, e->d_name);
+         closedir(d);
+         return 1;
+      }
+   }
+   closedir(d);
+   return 0;
+}
+
+/* The NVRAM save identity must be the playlist, and what the core loads
+ * back from the file must be what the next session's state holds. */
+static void nvram_test(struct core *core, const char *d1, const char *d2)
+{
+   static const unsigned char marker[8] = { 0x4f, 0x50, 0x45, 0x52, 0x41, 0x21, 0x21 };
+   char dir[4096];
+   char per[4200];
+   char m3u[4200];
+   char text[2 * 4096 + 4];
+   char srm[4096];
+   char other[4096];
+   unsigned char *srm_data = NULL;
+   unsigned char *state = NULL;
+   const unsigned char *mem = NULL;
+   size_t mem_len = 0;
+   size_t size;
+   long srm_size = 0;
+   FILE *f;
+   const char *slash;
+
+   strncpy(dir, d1, sizeof(dir) - 1);
+   dir[sizeof(dir) - 1] = 0;
+   slash = strrchr(dir, '/');
+   if (slash)
+      dir[slash - dir] = 0;
+   else
+      strcpy(dir, ".");
+   snprintf(per, sizeof(per), "%s/opera/per_game", dir);
+   snprintf(m3u, sizeof(m3u), "%s/nvram.m3u", dir);
+   snprintf(text, sizeof(text), "%s\n%s\n", d1, d2);
+   write_text(m3u, text);
+
+   check(load(core, m3u), "nvram: load the playlist");
+   check(g_disk->set_eject_state(true), "nvram: eject");
+   check(append_and_select(d2), "nvram: select disc 2");
+   check(g_disk->set_eject_state(false), "nvram: insert disc 2");
+   core->unload_game();
+
+   check(!find_file(per, "disc2.", ".srm", other, sizeof(other)),
+         "nvram: swapping did not create a per-disc save");
+   check(find_file(per, "nvram.", ".srm", srm, sizeof(srm)),
+         "nvram: the save is named after the playlist");
+
+   f = fopen(srm, "r+b");
+   check(f != NULL, "nvram: the save file opens");
+   if (f)
+   {
+      fseek(f, 0x1234, SEEK_SET);
+      fwrite(marker, 1, sizeof(marker), f);
+      fclose(f);
+   }
+
+   f = fopen(srm, "rb");
+   if (f)
+   {
+      fseek(f, 0, SEEK_END);
+      srm_size = ftell(f);
+      fseek(f, 0, SEEK_SET);
+      srm_data = (unsigned char *)malloc((size_t)srm_size);
+      if (srm_data && fread(srm_data, 1, (size_t)srm_size, f) != (size_t)srm_size)
+      {
+         free(srm_data);
+         srm_data = NULL;
+      }
+      fclose(f);
+   }
+   check(srm_data != NULL && srm_size > 0x1234, "nvram: the save was read back");
+
+   check(load(core, m3u), "nvram: reload the playlist");
+   size  = core->serialize_size();
+   state = (unsigned char *)malloc(size);
+   check(state && core->serialize(state, size), "nvram: serialize after reload");
+   check(find_chunk(state, size, "MEM2", &mem, &mem_len), "nvram: MEM2 is in the state");
+   check(srm_data && mem && mem_len >= (size_t)srm_size
+         && memcmp(mem + mem_len - (size_t)srm_size, srm_data,
+                   (size_t)srm_size) == 0,
+         "nvram: the save file was loaded back");
+
+   free(state);
+   free(srm_data);
+   core->unload_game();
+}
+
 int main(int argc, char **argv)
 {
    struct core core;
@@ -449,20 +695,25 @@ int main(int argc, char **argv)
    check(g_disk->get_image_index() == 0, "index starts at 0");
    check(!g_disk->get_eject_state(), "tray starts closed");
 
-   check(g_disk->add_image_index(), "append an image slot");
-   check(g_disk->get_num_images() == 2, "two images after append");
+   check(!g_disk->set_image_index(1), "selecting a disc with the tray closed is refused");
    memset(&info, 0, sizeof(info));
    info.path = argv[3];
+   check(!g_disk->replace_image_index(0, &info),
+         "replacing with the tray closed is refused");
+
+   check(g_disk->set_eject_state(true), "eject to manage the disc list");
+   check(g_disk->add_image_index(), "append an image slot");
+   check(g_disk->get_num_images() == 2, "two images after append");
    check(g_disk->replace_image_index(1, &info), "fill slot 1 with disc 2");
    check(path_is(1, argv[3]), "image 1 is disc 2");
    check(g_disk->set_image_index(1), "select image 1");
    check(g_disk->get_image_index() == 1, "index is 1");
-   check(!g_disk->set_image_index(2), "an index past the list is refused");
-   check(g_disk->get_image_index() == 1, "refused index left the index alone");
+   check(g_disk->set_image_index(2), "an index past the list means no disc");
+   check(g_disk->get_image_index() == 2, "the no-disc index is reported");
+   check(g_disk->set_image_index(1), "select image 1 again");
 
-   /* ---- tray open/close swaps the media ---- */
+   /* ---- tray close swaps the media ---- */
    log_clear();
-   check(g_disk->set_eject_state(true), "eject");
    check(g_disk->get_eject_state(), "tray is open");
    check(g_disk->set_eject_state(false), "insert disc 2");
    check(!g_disk->get_eject_state(), "tray is closed");
@@ -490,10 +741,10 @@ int main(int argc, char **argv)
 
    /* ---- a bad image fails, leaves the tray open, media still usable ---- */
    log_clear();
+   check(g_disk->set_eject_state(true), "eject before the bad image");
    check(g_disk->add_image_index(), "append a bad image slot");
    info.path = argv[6];
    check(g_disk->replace_image_index(2, &info), "fill slot 2 with a bad path");
-   check(g_disk->set_eject_state(true), "eject before the bad insert");
    check(g_disk->set_image_index(2), "select the bad image");
    check(!g_disk->set_eject_state(false), "inserting the bad image fails");
    check(g_disk->get_eject_state(), "the tray stays open on failure");
@@ -503,6 +754,15 @@ int main(int argc, char **argv)
    check(log_count("stateful swapped image") == 1, "the swap works after failure");
 
    core.unload_game();
+
+   /* ---- the Disk Control API contract ---- */
+   contract_test(&core, argv[2], argv[3], argv[4]);
+
+   /* ---- the frontend's last-used disc ---- */
+   initial_test(&core, argv[2], argv[3]);
+
+   /* ---- NVRAM follows the playlist, and comes back from the file ---- */
+   nvram_test(&core, argv[2], argv[3]);
 
    /* ---- three more discs, cycled back and forth ---- */
    check(load(&core, argv[2]), "multi: load disc 1");
@@ -516,8 +776,11 @@ int main(int argc, char **argv)
    log_clear();
    for (i = 0; i < 4; i++)
    {
+      /* Start on a different disc each time: the first insert of the
+       * disc already in the drive is a restore, not a swap. */
+      unsigned sel = (i + 1) & 3;
       check(g_disk->set_eject_state(true), "multi: eject");
-      check(g_disk->set_image_index((unsigned)i), "multi: select");
+      check(g_disk->set_image_index(sel), "multi: select");
       check(g_disk->set_eject_state(false), "multi: insert");
    }
    check(log_count("stateful swapped image") == 4, "multi: four swaps");
@@ -575,12 +838,11 @@ int main(int argc, char **argv)
    /* ---- replacing the image in the drive forces a new swap ---- */
    check(load(&core, argv[2]), "replace: load disc 1");
    check(append_and_select(argv[3]), "replace: append disc 2");
-   check(g_disk->set_eject_state(true), "replace: eject");
    check(g_disk->set_eject_state(false), "replace: insert disc 2");
    info.path = argv[4];
+   check(g_disk->set_eject_state(true), "replace: eject again");
    check(g_disk->replace_image_index(1, &info), "replace: slot 1 is now disc 3");
    log_clear();
-   check(g_disk->set_eject_state(true), "replace: eject again");
    check(g_disk->set_eject_state(false), "replace: insert disc 3");
    check(log_count("stateful swapped image") == 1,
          "replace: a replaced image is opened, not skipped");
