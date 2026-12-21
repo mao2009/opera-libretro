@@ -49,11 +49,15 @@ static cdimage_t  CDIMAGE;
 static uint32_t   CDIMAGE_SECTOR;
 static char      *g_GAME_INFO_PATH = NULL;
 
+static void ode_root_set_for_path(const char *path_);
+
 #define DISK_MAX 16
 static char       g_DISK_PATHS[DISK_MAX][PATH_MAX_LENGTH];
 static unsigned   g_DISK_COUNT = 0;
 static unsigned   g_DISK_INDEX = 0;
 static bool       g_DISK_EJECTED = false;
+static unsigned   g_DISK_LAST_SWAPPED = 0;
+static bool       g_DISK_HAVE_SWAPPED = false;
 static char       g_DISK_LABELS[DISK_MAX][128];
 
 static
@@ -461,6 +465,8 @@ cdimage_ode_launch(const char *path_)
                       g_OPTS.nvram_shared,
                       g_OPTS.nvram_version);
 
+  ode_root_set_for_path(path_);
+
   retro_cdimage_close(&CDIMAGE);
   CDIMAGE = next;
   cdimage_set_sector(0);
@@ -510,6 +516,8 @@ media_swap_stateful(const char *path_)
 
   game_info_path_save_path(path_);
 
+  ode_root_set_for_path(path_);
+
   opera_cdrom_media_load(opera_cdrom_device_get());
 
   retro_log_printf_cb(RETRO_LOG_INFO,
@@ -532,13 +540,18 @@ disk_set_eject_state(bool ejected_)
       return true;
     }
 
-  /* Closing tray: perform stateful swap if index changed. */
+  /* Closing tray: perform stateful swap, skipping if same index already swapped. */
   if(g_DISK_INDEX < g_DISK_COUNT)
     {
-      if(media_swap_stateful(g_DISK_PATHS[g_DISK_INDEX]) != 0)
+      if(!(g_DISK_HAVE_SWAPPED && g_DISK_LAST_SWAPPED == g_DISK_INDEX))
         {
-          g_DISK_EJECTED = true;
-          return false;
+          if(media_swap_stateful(g_DISK_PATHS[g_DISK_INDEX]) != 0)
+            {
+              g_DISK_EJECTED = true;
+              return false;
+            }
+          g_DISK_LAST_SWAPPED = g_DISK_INDEX;
+          g_DISK_HAVE_SWAPPED = true;
         }
     }
   g_DISK_EJECTED = false;
@@ -580,10 +593,19 @@ static
 bool
 disk_replace_image_index(unsigned index_, const struct retro_game_info *info_)
 {
+  unsigned i;
+
   if(index_ >= DISK_MAX || info_ == NULL || info_->path == NULL)
     return false;
   if(index_ >= g_DISK_COUNT)
-    g_DISK_COUNT = index_ + 1;
+    {
+      for(i = g_DISK_COUNT; i <= index_; i++)
+        {
+          g_DISK_PATHS[i][0] = 0;
+          g_DISK_LABELS[i][0] = 0;
+        }
+      g_DISK_COUNT = index_ + 1;
+    }
   strncpy(g_DISK_PATHS[index_], info_->path, PATH_MAX_LENGTH - 1);
   g_DISK_PATHS[index_][PATH_MAX_LENGTH - 1] = 0;
   return true;
@@ -610,6 +632,10 @@ disk_set_initial_image(unsigned index_, const char *label_)
     {
       strncpy(g_DISK_LABELS[index_], label_, sizeof(g_DISK_LABELS[index_]) - 1);
       g_DISK_LABELS[index_][sizeof(g_DISK_LABELS[index_]) - 1] = 0;
+    }
+  else
+    {
+      g_DISK_LABELS[index_][0] = 0;
     }
   return true;
 }
@@ -640,21 +666,34 @@ disk_get_image_label(unsigned index_, char *label_, size_t len_)
 
 static
 void
-ode_root_set_for_content(const struct retro_game_info *info_)
+ode_root_set_for_path(const char *path_)
 {
   char root[PATH_MAX_LENGTH];
 
+  if(path_ == NULL)
+    {
+      opera_cdrom_ode_set_root(NULL);
+      return;
+    }
+
+  strncpy(root, path_, sizeof(root) - 1);
+  root[sizeof(root) - 1] = 0;
+  path_basedir(root);
+
+  opera_cdrom_ode_set_root(root);
+}
+
+static
+void
+ode_root_set_for_content(const struct retro_game_info *info_)
+{
   if((info_ == NULL) || (info_->path == NULL))
     {
       opera_cdrom_ode_set_root(NULL);
       return;
     }
 
-  strncpy(root,info_->path,sizeof(root) - 1);
-  root[sizeof(root) - 1] = 0;
-  path_basedir(root);
-
-  opera_cdrom_ode_set_root(root);
+  ode_root_set_for_path(info_->path);
 }
 
 static
