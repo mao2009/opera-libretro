@@ -18,12 +18,14 @@
  */
 #include <dlfcn.h>
 #include <dirent.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <libretro.h>
+#include <retro_miscellaneous.h>
 
 #define DISK_MAX 16
 
@@ -471,10 +473,33 @@ static void contract_test(struct core *core, const char *d1,
    check(!g_disk->get_eject_state(), "contract: the tray is closed");
    check(g_disk->set_eject_state(true), "contract: eject again");
 
+   /* Adding a slot after every disc was removed must not silently select
+    * the new, empty slot. */
+   check(g_disk->add_image_index(), "contract: add after removing all");
+   check(g_disk->get_image_index() >= g_disk->get_num_images(),
+         "contract: the new empty slot is not selected");
+   check(!g_disk->set_image_index(0), "contract: the empty slot cannot be selected");
+   check(g_disk->set_eject_state(false), "contract: closing with no disc works");
+   check(!g_disk->get_eject_state(), "contract: the tray is closed");
+   check(g_disk->set_eject_state(true), "contract: eject again");
+   info.path = d1;
+   check(g_disk->replace_image_index(0, &info), "contract: fill the slot");
+   check(g_disk->set_image_index(0), "contract: select the filled slot");
+   check(g_disk->set_eject_state(false), "contract: insert after filling");
+
+   /* The boundary index is "no disc", not an array index. */
+   check(g_disk->set_eject_state(true), "contract: eject for the boundary index");
+   check(g_disk->set_image_index(UINT_MAX), "contract: UINT_MAX means no disc");
+   check(g_disk->get_image_index() == UINT_MAX, "contract: UINT_MAX is reported");
+   check(g_disk->add_image_index(), "contract: add with a UINT_MAX index");
+   check(g_disk->get_image_index() >= g_disk->get_num_images(),
+         "contract: the index stays no-disc after the add");
+   check(g_disk->set_image_index(0), "contract: select slot 0 again");
+
    for (i = 0; i < DISK_MAX; i++)
       if (!g_disk->add_image_index())
          break;
-   check(i == DISK_MAX, "contract: slots add up to the limit");
+   check(g_disk->get_num_images() == DISK_MAX, "contract: the list is at the limit");
    check(!g_disk->add_image_index(), "contract: the slot past the limit is refused");
    core->unload_game();
 }
@@ -484,6 +509,7 @@ static void initial_test(struct core *core, const char *d1, const char *d2)
    char dir[4096];
    char m3u[4200];
    char text[2 * 4096 + 4];
+   char longpath[PATH_MAX_LENGTH + 32];
    const char *slash;
 
    strncpy(dir, d1, sizeof(dir) - 1);
@@ -497,8 +523,29 @@ static void initial_test(struct core *core, const char *d1, const char *d2)
    snprintf(text, sizeof(text), "%s\n%s\n", d1, d2);
    write_text(m3u, text);
 
-   check(g_disk->set_initial_image(1, d2),
-         "initial: the frontend's choice is accepted");
+   memset(longpath, 'a', sizeof(longpath) - 1);
+   longpath[sizeof(longpath) - 1] = 0;
+
+   /* Invalid arguments are refused before anything is remembered. */
+   check(!g_disk->set_initial_image(0, NULL), "initial: a NULL path is refused");
+   check(!g_disk->set_initial_image(0, ""), "initial: an empty path is refused");
+   check(!g_disk->set_initial_image(DISK_MAX, d2),
+         "initial: an index past DISK_MAX is refused");
+   check(!g_disk->set_initial_image(0, longpath),
+         "initial: a very long path is refused");
+
+   /* The longest storable path fits exactly; one byte more does not. */
+   longpath[PATH_MAX_LENGTH - 1] = 0;
+   check(g_disk->set_initial_image(0, longpath),
+         "initial: the longest path is accepted");
+   longpath[PATH_MAX_LENGTH - 1] = 'a';
+   longpath[PATH_MAX_LENGTH] = 0;
+   check(!g_disk->set_initial_image(1, longpath),
+         "initial: one byte over is refused");
+   check(g_disk->set_initial_image(1, d2), "initial: a valid choice is accepted");
+   check(!g_disk->set_initial_image(1, ""),
+         "initial: an invalid call keeps the valid record");
+
    log_clear();
    check(load(core, m3u), "initial: the playlist loads");
    check(g_disk->get_image_index() == 1, "initial: disc 2 is selected");
@@ -516,6 +563,39 @@ static void initial_test(struct core *core, const char *d1, const char *d2)
          "initial: an out-of-range record is accepted for validation");
    check(load(core, m3u), "initial: the playlist loads with an out-of-range record");
    check(g_disk->get_image_index() == 0, "initial: out of range falls back to disc 1");
+   core->unload_game();
+}
+
+static void path_buffer_test(struct core *core, const char *d1)
+{
+   char buf[4096];
+   char small[8];
+   char tiny[3];
+   size_t n;
+
+   check(load(core, d1), "path: load");
+   n = strlen(d1);
+   check(!g_disk->get_image_path(0, NULL, 100), "path: a NULL buffer is refused");
+   check(!g_disk->get_image_path(0, buf, 0), "path: a zero size is refused");
+   check(!g_disk->get_image_path(0, buf, 1), "path: size 1 is refused");
+   check(!g_disk->get_image_path(0, buf, n), "path: one byte short is refused");
+   check(g_disk->get_image_path(0, buf, n + 1), "path: the exact size works");
+   check(strcmp(buf, d1) == 0, "path: the exact size returns the whole path");
+   check(g_disk->get_image_path(0, buf, sizeof(buf)), "path: a large buffer works");
+   check(strcmp(buf, d1) == 0, "path: a large buffer returns the path");
+   check(!g_disk->get_image_path(1, buf, sizeof(buf)),
+         "path: an invalid index is refused");
+
+   check(g_disk->get_image_label(0, small, sizeof(small)),
+         "label: a normal buffer answers");
+   check(strcmp(small, "disc1") == 0, "label: it is the name without extension");
+   memset(tiny, 'x', sizeof(tiny));
+   check(g_disk->get_image_label(0, tiny, sizeof(tiny)),
+         "label: a tiny buffer still answers");
+   check(tiny[sizeof(tiny) - 1] == 0, "label: the tiny buffer is terminated");
+   check(!g_disk->get_image_label(1, small, sizeof(small)),
+         "label: an invalid index is refused");
+   check(!g_disk->get_image_label(0, NULL, 10), "label: a NULL buffer is refused");
    core->unload_game();
 }
 
@@ -569,8 +649,6 @@ static int find_file(const char *dir, const char *prefix, const char *suffix,
    return 0;
 }
 
-/* The NVRAM save identity must be the playlist, and what the core loads
- * back from the file must be what the next session's state holds. */
 static void nvram_test(struct core *core, const char *d1, const char *d2)
 {
    static const unsigned char marker[8] = { 0x4f, 0x50, 0x45, 0x52, 0x41, 0x21, 0x21 };
@@ -762,6 +840,7 @@ int main(int argc, char **argv)
 
    /* ---- the frontend's last-used disc ---- */
    initial_test(&core, argv[2], argv[3]);
+   path_buffer_test(&core, argv[2]);
 
    /* ---- NVRAM follows the playlist, and comes back from the file ---- */
    nvram_test(&core, argv[2], argv[3]);

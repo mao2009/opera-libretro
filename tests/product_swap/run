@@ -1,0 +1,103 @@
+#!/bin/sh
+# Product-path disk swap integration test.
+#
+#   sh tests/product_swap/run
+#
+# Builds a copy of this tree as a test core (-DOPERA_TEST_HOOKS, no export
+# filter, ASan + UBSan), then runs tests/product_swap/product_swap_test.c
+# against it: every swap goes through the core's real extended Disk Control
+# callbacks and the sector is read back through the emulated CD-ROM device,
+# compared with the disc's .bin read directly.  Finally the media latch is
+# removed from the copy and the test is required to fail, so the check is
+# known not to pass on a broken swap.
+#
+# Host only.  CHD cases run when chdman is on PATH.
+set -e
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+
+CC=${CC:-cc}
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/product_swap_test.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+# A source copy, so the test core never replaces the normal one.
+mkdir -p "$WORK/src"
+tar --exclude=.git --exclude='*.o' --exclude='*.so' --exclude='*.dll' \
+    --exclude='.build-config' --exclude=libs --exclude=obj \
+    -cf - . | tar -xf - -C "$WORK/src"
+
+python3 tests/chd/make_fixture.py "$WORK/disc1" 1 1500 900
+python3 tests/chd/make_fixture.py "$WORK/disc2" 2 1200 600
+python3 tests/chd/make_fixture.py "$WORK/disc3" 3 1500 900
+cat > "$WORK/corrupt.cue" <<'EOF'
+FILE "no-such-file.bin" BINARY
+  TRACK 01 MODE1/2352
+    INDEX 01 00:00:00
+EOF
+
+CHD_ARGS=
+if command -v chdman >/dev/null; then
+   chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null
+   chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null
+   CHD_ARGS="$WORK/disc1.chd $WORK/disc2.chd"
+else
+   echo "chdman not found: CHD checks are skipped" >&2
+fi
+
+build_core() {
+   make -C "$WORK/src" -j"$(nproc)" \
+      SANITIZER=address,undefined \
+      TARGET_NAME=opera_test \
+      SHARED="-shared -lpthread -lm" \
+      COREDEFINES=-DOPERA_TEST_HOOKS >/dev/null
+}
+
+build_core
+
+"$CC" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+   -Ilibretro-common/include \
+   -o "$WORK/product_swap_test" tests/product_swap/product_swap_test.c \
+   -ldl -lm -lpthread
+
+export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+
+# shellcheck disable=SC2086
+"$WORK/product_swap_test" "$WORK/src/opera_test_libretro.so" \
+   "$WORK/disc1.cue" "$WORK/disc1.bin" \
+   "$WORK/disc2.cue" "$WORK/disc2.bin" \
+   "$WORK/disc3.cue" "$WORK/disc3.bin" \
+   "$WORK/missing.cue" "$WORK/corrupt.cue" \
+   $CHD_ARGS
+
+# Fault injection: without the media latch a swap leaves the drive empty,
+# and the test must notice.  Patch only the swap path in the copy.
+python3 - "$WORK/src/libretro.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = '''  opera_cdrom_media_load(opera_cdrom_device_get());
+
+  retro_log_printf_cb(RETRO_LOG_INFO,
+                      "[Opera]: stateful swapped image - %s\\n",'''
+new = '''  /* fault injection: media latch removed */
+
+  retro_log_printf_cb(RETRO_LOG_INFO,
+                      "[Opera]: stateful swapped image - %s\\n",'''
+if old not in s:
+    sys.exit("swap media latch not found")
+open(p, 'w').write(s.replace(old, new, 1))
+EOF
+build_core
+
+if "$WORK/product_swap_test" "$WORK/src/opera_test_libretro.so" \
+   "$WORK/disc1.cue" "$WORK/disc1.bin" \
+   "$WORK/disc2.cue" "$WORK/disc2.bin" \
+   "$WORK/disc3.cue" "$WORK/disc3.bin" \
+   "$WORK/missing.cue" "$WORK/corrupt.cue" \
+   $CHD_ARGS >"$WORK/fault.log" 2>&1; then
+   echo "FAIL: the test passed with the media latch removed" >&2
+   exit 1
+fi
+echo "fault injection: the test fails when the media latch is removed"
+grep -m1 '^FAIL' "$WORK/fault.log" || true

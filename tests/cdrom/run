@@ -24,9 +24,8 @@ OPERA=$(sed -n 's#^[[:space:]]*$(OPERA_DIR)/\([A-Za-z0-9_]*\.c\).*#libopera/\1#p
 [ -n "$OPERA" ] || { echo "no libopera sources in Makefile.common" >&2; exit 1; }
 
 L=libretro-common
-WORK=${TMPDIR:-/tmp}/cdrom_media_test.$$
-mkdir -p "$WORK"
-trap 'rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/cdrom_media_test.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
 SRC="tests/cdrom/cdrom_media_test.c $OPERA
      retro_cdimage.c cuefile.c opera_lr_callbacks.c
@@ -48,7 +47,8 @@ SRC="tests/cdrom/cdrom_media_test.c $OPERA
 
 # eval, so the quoted INLINE="inline" in DEFS reaches the compiler as the
 # Makefile passes it; SRC is flattened first, since a newline inside eval
-# would end the command.
+# would end the command.  DEFS comes from the Makefile and the only path in
+# the command is WORK, which is quoted.
 SRC=$(echo $SRC)
 eval "$CC -O1 -g $DEFS -fsanitize=address,undefined \
    -fno-sanitize-recover=undefined -I. -I$L/include -Ilibopera \
@@ -58,15 +58,16 @@ eval "$CC -O1 -g $DEFS -fsanitize=address,undefined \
 python3 tests/chd/make_fixture.py "$WORK/disc1" 1 1500 900
 python3 tests/chd/make_fixture.py "$WORK/disc2" 2 1200 600
 
-CHD_ARGS=
+# Positional parameters keep the CHD paths quoted.
+set --
 if command -v chdman >/dev/null; then
    chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null
    chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null
-   CHD_ARGS="$WORK/disc1.chd $WORK/disc2.chd"
+   set -- "$WORK/disc1.chd" "$WORK/disc2.chd"
 else
    echo "chdman not found: CHD checks are skipped" >&2
 fi
 
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
-# shellcheck disable=SC2086
-"$WORK/cdrom_media_test" "$WORK/disc1.cue" "$WORK/disc2.cue" $CHD_ARGS
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+"$WORK/cdrom_media_test" "$WORK/disc1.cue" "$WORK/disc2.cue" "$@"

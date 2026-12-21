@@ -22,11 +22,11 @@ cd "$ROOT"
 command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 1; }
 
 CC=${CC:-cc}
-WORK=${TMPDIR:-/tmp}/libretro_disk_test.$$
-mkdir -p "$WORK"
-trap 'rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/libretro_disk_test.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
-# The core has to be the current build of this tree.
+# The core has to be the current build of this tree.  A sanitizer change
+# rebuilds it: the Makefile keys its objects on the compile flags.
 make -s opera_libretro.so
 
 python3 tests/chd/make_fixture.py "$WORK/disc1" 1
@@ -42,11 +42,12 @@ with open(sys.argv[2], 'w') as f:
             '    INDEX 01 00:00:00\n')
 EOF
 
-CHD_ARGS=
+# Positional parameters, so paths (and TMPDIR with spaces) stay quoted.
+set --
 if command -v chdman >/dev/null; then
    chdman createcd -f -i "$WORK/disc1.cue" -o "$WORK/disc1.chd" >/dev/null
    chdman createcd -f -i "$WORK/disc2.cue" -o "$WORK/disc2.chd" >/dev/null
-   CHD_ARGS="$WORK/disc1.chd $WORK/disc2.chd"
+   set -- "$WORK/disc1.chd" "$WORK/disc2.chd"
 else
    echo "chdman not found: CHD checks are skipped" >&2
 fi
@@ -57,8 +58,8 @@ fi
    -ldl -lm -lpthread
 
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
-# shellcheck disable=SC2086
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 "$WORK/disk_control_test" "$ROOT/opera_libretro.so" \
    "$WORK/disc1.cue" "$WORK/disc2.cue" "$WORK/disc3.cue" \
    "$WORK/game.iso" "$WORK/missing.cue" "$WORK/corrupt.cue" \
-   $CHD_ARGS
+   "$@"
