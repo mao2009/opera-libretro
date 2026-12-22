@@ -909,6 +909,132 @@ static void reset_test(struct core *core, const char *d1, const char *d2)
    core->unload_game();
 }
 
+/* Duplicate list entries of the same media must not turn into a reset
+ * when one of them is removed. */
+static void duplicate_test(struct core *core, const char *d1)
+{
+   struct retro_game_info info;
+
+   check(load(core, d1), "duplicate: load disc 1");
+   log_clear();
+   check(g_disk->set_eject_state(true), "duplicate: eject");
+   check(g_disk->add_image_index(), "duplicate: add a second entry");
+   memset(&info, 0, sizeof(info));
+   info.path = d1;
+   check(g_disk->replace_image_index(1, &info), "duplicate: same path at index 1");
+   check(g_disk->set_image_index(1), "duplicate: select index 1");
+   check(g_disk->set_eject_state(false), "duplicate: insert");
+   run_frames(core, 1);
+   check(log_count("resetting after disc change") == 0,
+         "duplicate: the same path at another index does not reset");
+
+   check(g_disk->set_eject_state(true), "duplicate: eject again");
+   check(g_disk->replace_image_index(0, NULL), "duplicate: remove index 0");
+   check(g_disk->set_image_index(0), "duplicate: select the shifted entry");
+   check(g_disk->set_eject_state(false), "duplicate: insert again");
+   run_frames(core, 1);
+   check(log_count("resetting after disc change") == 0,
+         "duplicate: removal and reinsert do not reset");
+   core->unload_game();
+}
+
+/* An NVRAM change made in memory, never saved, must reach the same file
+ * and survive the automatic reset of a disc change. */
+static void nvram_unsaved_test(struct core *core, const char *d1, const char *d2)
+{
+   static const unsigned char marker[16] = {
+      'U', 'N', 'S', 'A', 'V', 'E', 'D', '-', 'N', 'V', 'R', 'A', 'M', '!', '!', '!'
+   };
+   struct retro_game_info info;
+   char dir[4096];
+   char per[4200];
+   char m3u[4200];
+   char text[2 * 4096 + 4];
+   char srm[4096];
+   unsigned char *file_after = NULL;
+   unsigned char *state = NULL;
+   const unsigned char *mem = NULL;
+   size_t mem_len = 0;
+   size_t size;
+   size_t nvram_size = 0;
+   uint32_t ram_bytes = 0;
+   long file_size_after = 0;
+   const char *slash;
+   int found = 0;
+   long i;
+
+   strncpy(dir, d1, sizeof(dir) - 1);
+   dir[sizeof(dir) - 1] = 0;
+   slash = strrchr(dir, '/');
+   if (slash)
+      dir[slash - dir] = 0;
+   else
+      strcpy(dir, ".");
+   snprintf(per, sizeof(per), "%s/opera/per_game", dir);
+   snprintf(m3u, sizeof(m3u), "%s/unsaved-nvram.m3u", dir);
+   snprintf(text, sizeof(text), "%s\n%s\n", d1, d2);
+   write_text(m3u, text);
+
+   check(load(core, m3u), "unsaved nvram: load the playlist");
+   run_frames(core, 30);
+
+   size  = core->serialize_size();
+   state = (unsigned char *)malloc(size);
+   check(state && core->serialize(state, size), "unsaved nvram: serialize");
+   check(find_chunk(state, size, "MEM2", &mem, &mem_len) && mem_len > 5,
+         "unsaved nvram: MEM2 holds the NVRAM");
+   if (mem && mem_len > 5)
+   {
+      /* MEM2 is cfg (u8), DRAM size (u32 LE), DRAM, NVRAM. */
+      ram_bytes = (uint32_t)mem[1] | ((uint32_t)mem[2] << 8)
+                | ((uint32_t)mem[3] << 16) | ((uint32_t)mem[4] << 24);
+      if (mem_len > (size_t)ram_bytes + 5)
+         nvram_size = mem_len - 5 - (size_t)ram_bytes;
+   }
+   check(nvram_size > 0x1000 && nvram_size < mem_len,
+         "unsaved nvram: the NVRAM size is known");
+   if (nvram_size)
+      memcpy((void *)(mem + mem_len - nvram_size + 0x100),
+             marker, sizeof(marker));
+   check(core->unserialize(state, size),
+         "unsaved nvram: the modified state loads");
+
+   /* No explicit save: the disc change has to carry the in-memory NVRAM. */
+   check(g_disk->set_eject_state(true), "unsaved nvram: eject");
+   check(g_disk->add_image_index(), "unsaved nvram: append disc 2");
+   memset(&info, 0, sizeof(info));
+   info.path = d2;
+   check(g_disk->replace_image_index(1, &info), "unsaved nvram: fill slot 1");
+   check(g_disk->set_image_index(1), "unsaved nvram: select disc 2");
+   check(g_disk->set_eject_state(false), "unsaved nvram: insert disc 2");
+   run_frames(core, 1);
+
+   check(core->serialize(state, size), "unsaved nvram: serialize after");
+   check(find_chunk(state, size, "MEM2", &mem, &mem_len)
+         && mem_len >= nvram_size,
+         "unsaved nvram: MEM2 after the reset");
+   check(nvram_size && mem
+         && memcmp(mem + mem_len - nvram_size + 0x100,
+                   marker, sizeof(marker)) == 0,
+         "unsaved nvram: the in-memory update survived the reset");
+
+   check(find_file(per, "unsaved-nvram.", ".srm", srm, sizeof(srm))
+         && read_file(srm, &file_after, &file_size_after),
+         "unsaved nvram: the same file reads after");
+   if (file_after)
+      for (i = 0; i + (long)sizeof(marker) <= file_size_after; i++)
+         if (memcmp(file_after + i, marker, sizeof(marker)) == 0)
+         {
+            found = 1;
+            break;
+         }
+   check(found, "unsaved nvram: the update was saved to the same file");
+
+   free(file_after);
+   free(state);
+   core->unload_game();
+}
+
 int main(int argc, char **argv)
 {
    struct core core;
@@ -1044,6 +1170,8 @@ int main(int argc, char **argv)
    /* ---- NVRAM follows the playlist, and comes back from the file ---- */
    nvram_test(&core, argv[2], argv[3]);
    reset_test(&core, argv[2], argv[3]);
+   duplicate_test(&core, argv[2]);
+   nvram_unsaved_test(&core, argv[2], argv[3]);
 
    /* ---- three more discs, cycled back and forth ---- */
    check(load(&core, argv[2]), "multi: load disc 1");

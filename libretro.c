@@ -583,9 +583,13 @@ disk_set_eject_state(bool ejected_)
         return false;
 
       /* Compare the media itself, not just the index: a duplicate entry
-       * of the disc already in the drive is not a disc change. */
-      if(!(g_DISK_MEDIA_LOADED
-           && (strcmp(g_DISK_MEDIA_PATH, g_DISK_PATHS[g_DISK_INDEX]) == 0)))
+       * of the disc already in the drive is not a disc change.  Keep the
+       * record on the selected entry, so removing the other duplicate
+       * later does not lose track of the media. */
+      if(g_DISK_MEDIA_LOADED
+         && (strcmp(g_DISK_MEDIA_PATH, g_DISK_PATHS[g_DISK_INDEX]) == 0))
+        g_DISK_MEDIA_INDEX = g_DISK_INDEX;
+      else
         {
           if(media_swap_stateful(g_DISK_PATHS[g_DISK_INDEX]) != 0)
             {
@@ -683,7 +687,24 @@ disk_replace_image_index(unsigned index_, const struct retro_game_info *info_)
       if(g_DISK_MEDIA_LOADED)
         {
           if(g_DISK_MEDIA_INDEX == index_)
-            g_DISK_MEDIA_LOADED = false;
+            {
+              /* Another entry may name the same media: keep the record on
+               * it instead of forgetting the disc in the drive. */
+              unsigned dup = g_DISK_COUNT;
+              for(i = 0; i < g_DISK_COUNT; i++)
+                if(strcmp(g_DISK_PATHS[i], g_DISK_MEDIA_PATH) == 0)
+                  {
+                    dup = i;
+                    break;
+                  }
+              if(dup < g_DISK_COUNT)
+                g_DISK_MEDIA_INDEX = dup;
+              else
+                {
+                  g_DISK_MEDIA_LOADED = false;
+                  g_DISK_MEDIA_PATH[0] = 0;
+                }
+            }
           else if(g_DISK_MEDIA_INDEX > index_)
             g_DISK_MEDIA_INDEX--;
         }
@@ -713,10 +734,14 @@ disk_replace_image_index(unsigned index_, const struct retro_game_info *info_)
     }
   strlcpy(g_DISK_PATHS[index_], info_->path, PATH_MAX_LENGTH);
   g_DISK_LABELS[index_][0] = 0;
-  /* The path in the drive is no longer this entry's: a later insert at
-   * this index has to open the new image. */
-  if(g_DISK_MEDIA_LOADED && g_DISK_MEDIA_INDEX == index_)
-    g_DISK_MEDIA_LOADED = false;
+  /* The path in the drive is no longer this entry's (unless the same path
+   * was put back): a later insert at this index has to open the image. */
+  if(g_DISK_MEDIA_LOADED && g_DISK_MEDIA_INDEX == index_
+     && (strcmp(info_->path, g_DISK_MEDIA_PATH) != 0))
+    {
+      g_DISK_MEDIA_LOADED = false;
+      g_DISK_MEDIA_PATH[0] = 0;
+    }
   return true;
 }
 
