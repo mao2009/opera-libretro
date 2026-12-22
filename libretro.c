@@ -1188,7 +1188,10 @@ retro_load_game(const struct retro_game_info *info_)
   g_DISK_CONTENT_LOADED = true;
   g_DISK_MEDIA_INDEX    = g_DISK_INDEX;
   g_DISK_MEDIA_LOADED   = true;
-  strlcpy(g_DISK_MEDIA_PATH, content_path, sizeof(g_DISK_MEDIA_PATH));
+  if(content_path != NULL)
+    strlcpy(g_DISK_MEDIA_PATH, content_path, sizeof(g_DISK_MEDIA_PATH));
+  else
+    g_DISK_MEDIA_PATH[0] = 0;
   g_RESET_PENDING       = false;
 
   return true;

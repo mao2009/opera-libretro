@@ -1072,6 +1072,11 @@ int main(int argc, char **argv)
    core.set_input_state(input_state_cb);
    core.init();
 
+   /* A core that supports no content must survive a load without one. */
+   check(load(&core, NULL), "load without content");
+   check(g_disk != NULL, "the interface is there without content");
+   core.unload_game();
+
    /* ---- one disc, then a second appended ---- */
    {
       int loaded = load(&core, argv[2]);
