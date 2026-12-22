@@ -194,19 +194,18 @@ python3 - "$WORK/src/libretro.c" <<'EOF' || { echo "the fault patch failed" >&2;
 import sys
 p = sys.argv[1]
 s = open(p).read()
-old = '''  opera_cdrom_media_load(opera_cdrom_device_get());
-
-  retro_log_printf_cb(RETRO_LOG_INFO,
-                      "[Opera]: stateful swapped image - %s\\n",'''
-new = '''  /* fault injection: media latch removed */
-
-  retro_log_printf_cb(RETRO_LOG_INFO,
-                      "[Opera]: stateful swapped image - %s\\n",'''
+old = '''  /* Drop the old backing image only after the new one opened successfully. */
+  retro_cdimage_close(&CDIMAGE);
+  CDIMAGE = next;
+  cdimage_set_sector(0);'''
+new = '''  /* fault injection: the new image is dropped, the old one stays */
+  retro_cdimage_close(&next);
+  cdimage_set_sector(0);'''
 if old not in s:
-    sys.exit("swap media latch not found")
+    sys.exit("swap image assignment not found")
 open(p, 'w').write(s.replace(old, new, 1))
 EOF
-grep -q 'fault injection: media latch removed' "$WORK/src/libretro.c" \
+grep -q 'fault injection: the new image is dropped' "$WORK/src/libretro.c" \
    || fail "the fault was not applied"
 build_core
 
@@ -218,7 +217,7 @@ fi
 [ "$FAULT_RC" -eq 1 ] || fail "the fault core exited $FAULT_RC, want an assertion failure (1)"
 no_sanitizer "$WORK/logs/fault.log" || fail "a sanitizer reported during the fault run"
 if is_target_failure "$WORK/logs/fault.log" "$TARGET_ID"; then
-   echo "fault injection: the test fails at [$TARGET_ID] when the media latch is removed"
+   echo "fault injection: the test fails at [$TARGET_ID] when the new image is dropped"
 else
    fail "the fault run did not fail at the injected assertion [$TARGET_ID]"
    grep -m3 '^FAIL' "$WORK/logs/fault.log" >&2 || true

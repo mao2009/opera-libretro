@@ -379,12 +379,9 @@ int main(int argc, char **argv)
    step(g_disk->set_image_index(3), "product: select the missing disc");
    check(!g_disk->set_eject_state(false), "product: inserting the missing disc fails");
    check(g_disk->get_eject_state(), "product: the tray stays open");
-   {
-      uint8_t got[4096];
-      uint32_t len = 0;
-      check(hook_read(LBA, got, sizeof(got), &len) != 0,
-            "product: the open tray serves no sector");
-   }
+   /* The tray is open but the media change is deferred: the running
+    * game keeps its disc until an insert is confirmed. */
+   read_matches(argv[7], "product: the open tray still reads disc 3");
    step(g_disk->set_image_index(2), "product: select disc 3 again");
    step(g_disk->set_eject_state(false), "product: put disc 3 back");
    read_matches(argv[7], "product: disc 3 reads again");
@@ -444,6 +441,20 @@ int main(int argc, char **argv)
       step(g_disk->set_image_index(0), "product: CHD -> CUE back to disc 1");
       step(g_disk->set_eject_state(false), "product: insert disc 1 after CHD");
       read_matches(argv[3], "product: disc 1 reads after CHD");
+   }
+
+   /* Removing every image and closing the tray empties the drive. */
+   step(g_disk->set_eject_state(true), "removal: eject");
+   while (g_disk->get_num_images() > 0)
+      check(g_disk->replace_image_index(g_disk->get_num_images() - 1, NULL),
+            "removal: remove an image");
+   check(g_disk->get_num_images() == 0, "removal: no images left");
+   step(g_disk->set_eject_state(false), "removal: close the empty tray");
+   {
+      uint8_t got[4096];
+      uint32_t len = 0;
+      check(hook_read(LBA, got, sizeof(got), &len) != 0,
+            "removal: the drive is empty");
    }
 
    cleanup();
